@@ -37,9 +37,10 @@ FotoTag/
 - **Hasil 2 file**: tombol "Unduh 2 Foto (Geotag + Asli)" mengunduh dua file sekaligus:
   1. `gps-map-camera_YYYYMMDD_HHMMSS.jpg` — foto ber-watermark geotag (JPG kualitas 0.92, sisi terpanjang maksimal 1600 px).
   2. `gps-map-camera_YYYYMMDD_HHMMSS_asli.jpg` — foto asli tanpa watermark, memakai file asli dari kamera/galeri (ekstensi mengikuti jenis file: `.jpg`, `.png`, `.webp`, atau `.gif`).
-  Bila browser meminta izin unduhan ganda, pilih Izinkan.
+  Kedua unduhan dipicu langsung dalam satu ketukan (tanpa `setTimeout`). Bila browser meminta izin unduhan ganda, pilih Izinkan.
+- **Tombol cadangan**: "Unduh Geotag Saja" dan "Unduh Asli Saja" mengunduh satu file per ketukan. Pakai bila browser HP (misalnya Safari iPhone) atau pengaturan "Automatic downloads" hanya mengizinkan satu file per ketukan. Tombol "Unduh Geotag Saja" butuh GPS terkunci; "Unduh Asli Saja" tidak butuh GPS dan tidak mengosongkan catatan.
 - **Tombol simpan**: "Simpan ke Riwayat Offline" menyimpan kedua file (ber-watermark dan asli) ke IndexedDB.
-- **Tab Riwayat**: daftar foto tersimpan di IndexedDB, badge jumlah antrean, tombol "Unduh Ulang" (mengunduh lagi kedua file) dan "Hapus" per item. Tersedia juga info antrean di tab Kamera.
+- **Tab Riwayat**: daftar foto tersimpan di IndexedDB, badge jumlah antrean, tombol "Unduh Ulang" (mengunduh lagi kedua file), "Unduh Asli" (satu file asli saja), dan "Hapus" per item. Tersedia juga info antrean di tab Kamera.
 - **Offline-first**: app shell di-precache Service Worker; tile peta disimpan di cache terpisah; reverse geocoding Nominatim tidak di-cache dan otomatis menampilkan "Mode Offline (Koordinat saja)" saat koneksi putus.
 
 ## Menjalankan secara lokal
@@ -76,7 +77,7 @@ Service Worker didaftarkan otomatis oleh `js/app.js` (`registerServiceWorker()`)
 navigator.serviceWorker.register('./sw.js');
 ```
 
-Pendaftaran hanya berjalan di secure context (HTTPS/localhost). Saat pertama kali online, `sw.js` menyimpan app shell ke cache `gps-map-camera-shell-v1.1.0`. Setelah itu aplikasi bisa dibuka tanpa internet. Bila file app shell diubah, naikkan konstanta `VERSION` di `sw.js` agar cache lama dibersihkan.
+Pendaftaran hanya berjalan di secure context (HTTPS/localhost). Saat pertama kali online, `sw.js` menyimpan app shell ke cache `gps-map-camera-shell-v1.2.0`. Setelah itu aplikasi bisa dibuka tanpa internet. Bila file app shell diubah, naikkan konstanta `VERSION` di `sw.js` agar cache lama dibersihkan.
 
 ## Aturan teknis & penanganan kasus khusus
 
@@ -89,7 +90,8 @@ Pendaftaran hanya berjalan di secure context (HTTPS/localhost). Saat pertama kal
 | Nominatim error/timeout | Timeout 8 detik via `AbortController`; alamat menjadi "Alamat gagal dimuat… (Koordinat saja)" atau pesan timeout. Tidak ada API key palsu; endpoint publik tanpa kunci. |
 | Tile peta gagal | Timeout 6 detik, mini-map memakai placeholder, status di kartu preview: "Mini-map gagal dimuat". |
 | Penyimpanan penuh | Pesan "Penyimpanan perangkat penuh…" dan saran menghapus foto di tab Riwayat. Riwayat menyimpan 2 file per foto (ber-watermark + asli), jadi ruang yang dipakai lebih besar. |
-| Unduhan ganda diblokir browser | Foto ber-watermark tetap terunduh lebih dulu; izinkan unduhan ganda lalu tekan "Unduh Ulang" di tab Riwayat, atau ulangi unduhan. |
+| Unduhan ganda diblokir browser | Foto ber-watermark tetap terunduh lebih dulu. Izinkan unduhan ganda (Chrome/Edge: izin "Automatic downloads"), lalu pakai tombol "Unduh Asli Saja" atau "Unduh Geotag Saja". Di tab Riwayat tersedia "Unduh Asli". |
+| Safari iPhone | Dua unduhan dipicu dalam satu ketukan. Safari menampilkan dialog konfirmasi unduhan untuk tiap file; ketuk Download/Unduh. Bila hanya satu file yang masuk, pakai tombol "Unduh Geotag Saja" atau "Unduh Asli Saja". |
 | HTTP (bukan HTTPS) | Peringatan tampil, tombol kamera dinonaktifkan; galeri & riwayat tetap bekerja. |
 | File bukan gambar | Pesan error jelas, foto sebelumnya tidak hilang. |
 

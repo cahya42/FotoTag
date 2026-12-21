@@ -33,7 +33,6 @@
   const REFRESH_OPTS = { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 };
   const FONT_STACK = '"Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
   const TOAST_MS = 3800;
-  const DOWNLOAD_GAP_MS = 350;         // jeda antar unduhan (ber-watermark lalu asli)
 
   // =====================================================================
   // 2. ELEMEN & STATE
@@ -185,7 +184,8 @@
       'secureWarn', 'permWarn', 'locDot', 'locCoords', 'locAcc', 'locAddress', 'btnRefreshGps',
       'noteInput', 'noteLock', 'noteHint', 'cameraInput', 'galleryInput', 'btnCamera', 'btnGallery',
       'mapStatus', 'previewEmpty', 'previewWrap', 'previewCanvas', 'previewMeta', 'btnDownload',
-      'btnSave', 'queueInfo', 'historySummary', 'historyEmpty', 'historyList', 'toast',
+      'btnDownloadWm', 'btnDownloadOriginal', 'btnSave', 'queueInfo', 'historySummary', 'historyEmpty',
+      'historyList', 'toast',
     ];
     for (const id of ids) els[id] = document.getElementById(id);
   }
@@ -361,17 +361,33 @@
       btnDl.dataset.action = 'download';
       btnDl.textContent = 'Unduh Ulang';
 
+      const btnOrig = document.createElement('button');
+      btnOrig.type = 'button';
+      btnOrig.className = 'btn btn--ghost btn--sm';
+      btnOrig.dataset.action = 'download-original';
+      btnOrig.textContent = 'Unduh Asli';
+      btnOrig.hidden = !(rec.originalBlob instanceof Blob);
+
       const btnDel = document.createElement('button');
       btnDel.type = 'button';
       btnDel.className = 'btn btn--danger btn--sm';
       btnDel.dataset.action = 'delete';
       btnDel.textContent = 'Hapus';
 
-      actions.append(btnDl, btnDel);
+      actions.append(btnDl, btnOrig, btnDel);
       body.append(actions);
       li.append(img, body);
       els.historyList.append(li);
     }
+  }
+
+  function historyOriginalInfo(rec) {
+    if (!(rec.originalBlob instanceof Blob)) return null;
+    const when = new Date(rec.createdAt || Date.now());
+    return {
+      blob: rec.originalBlob,
+      filename: rec.originalFilename || buildOriginalFilename(when, rec.originalBlob.type),
+    };
   }
 
   async function handleHistoryClick(event) {
@@ -389,17 +405,25 @@
         return;
       }
       const wmName = rec.filename || buildFilename(new Date(rec.createdAt || Date.now()));
-      const hasOriginal = rec.originalBlob instanceof Blob;
-      const origName = hasOriginal
-        ? (rec.originalFilename || buildOriginalFilename(new Date(rec.createdAt || Date.now()), rec.originalBlob.type))
-        : '';
-      triggerDownloadPair(rec.blob, wmName, hasOriginal ? rec.originalBlob : null, origName);
+      const orig = historyOriginalInfo(rec);
+      triggerDownloadPair(rec.blob, wmName, orig ? orig.blob : null, orig ? orig.filename : '');
       toast(
-        hasOriginal
+        orig
           ? '2 foto diunduh ulang: ber-watermark dan foto asli. Izinkan unduhan ganda bila browser meminta.'
           : 'Foto ber-watermark diunduh ulang dari riwayat offline.',
         'success'
       );
+      return;
+    }
+
+    if (btn.dataset.action === 'download-original') {
+      const orig = historyOriginalInfo(rec);
+      if (!orig) {
+        toast('File foto asli tidak ditemukan di riwayat.', 'error');
+        return;
+      }
+      triggerDownload(orig.blob, orig.filename);
+      toast('Foto asli tanpa watermark diunduh ulang.', 'success');
       return;
     }
 
@@ -433,11 +457,12 @@
   }
 
   // Unduh 2 file: foto ber-watermark lalu foto asli tanpa watermark.
+  // Kedua klik dijalankan langsung di dalam gestur pengguna yang sama, tanpa
+  // setTimeout, karena Safari iOS memblokir unduhan yang lepas dari gestur.
   function triggerDownloadPair(watermarkedBlob, watermarkedName, originalBlob, originalName) {
     triggerDownload(watermarkedBlob, watermarkedName);
     if (!(originalBlob instanceof Blob)) return false;
-    // Jeda singkat agar browser tidak menolak unduhan kedua.
-    setTimeout(() => triggerDownload(originalBlob, originalName), DOWNLOAD_GAP_MS);
+    triggerDownload(originalBlob, originalName);
     return true;
   }
 
@@ -1288,13 +1313,19 @@
 
   function syncActionButtons() {
     const hasPhoto = !!state.photo;
-    els.btnDownload.disabled = !hasPhoto || !!state.busy;
-    els.btnSave.disabled = !hasPhoto || !!state.busy;
+    const hasOriginal = hasPhoto && state.photo.file instanceof Blob;
+    const busy = !!state.busy;
+    els.btnDownload.disabled = !hasPhoto || busy;
+    els.btnDownloadWm.disabled = !hasPhoto || busy;
+    els.btnDownloadOriginal.disabled = !hasOriginal || busy;
+    els.btnSave.disabled = !hasPhoto || busy;
     els.btnDownload.textContent = '';
     els.btnDownload.append(
       makeButtonIcon('download'),
       state.busy === 'download' ? 'Menyiapkan 2 foto…' : 'Unduh 2 Foto (Geotag + Asli)'
     );
+    els.btnDownloadWm.textContent = state.busy === 'download-wm' ? 'Menyiapkan…' : 'Unduh Geotag Saja';
+    els.btnDownloadOriginal.textContent = state.busy === 'download-original' ? 'Menyiapkan…' : 'Unduh Asli Saja';
     els.btnSave.textContent = '';
     els.btnSave.append(
       makeButtonIcon('save'),
@@ -1427,6 +1458,49 @@
         ? '2 foto diunduh: ber-watermark dan foto asli. Izinkan unduhan ganda bila browser meminta.'
         : 'Foto ber-watermark diunduh.';
       toast(cleared ? `${baseMsg} Catatan dikosongkan (tidak dikunci).` : baseMsg, 'success');
+    } catch (err) {
+      console.error('Unduh gagal:', err);
+      toast(`Gagal membuat file JPG: ${err.message || 'kesalahan tidak diketahui'}.`, 'error');
+    } finally {
+      state.busy = null;
+      syncActionButtons();
+    }
+  }
+
+  // Unduh satu file saja (fallback bila browser memblokir unduhan ganda).
+  async function handleDownloadSingle(kind) {
+    if (state.busy) return;
+    if (!state.photo) {
+      toast('Ambil foto terlebih dahulu.', 'error');
+      return;
+    }
+    const now = new Date();
+    if (kind === 'original') {
+      const original = state.photo.file instanceof Blob ? state.photo.file : null;
+      if (!original) {
+        toast('File foto asli tidak tersedia. Muat ulang foto lalu coba lagi.', 'error');
+        return;
+      }
+      triggerDownload(original, buildOriginalFilename(now, original.type));
+      toast('Foto asli tanpa watermark diunduh.', 'success');
+      return;
+    }
+    if (!state.position) {
+      toast('GPS belum terkunci. Tunggu badge "GPS Terkunci" lalu coba lagi.', 'error');
+      return;
+    }
+    state.busy = 'download-wm';
+    syncActionButtons();
+    try {
+      const { blob } = await composeBlob();
+      triggerDownload(blob, buildFilename(now));
+      const cleared = clearNoteAfterFinal();
+      toast(
+        cleared
+          ? 'Foto ber-watermark diunduh. Catatan dikosongkan (tidak dikunci).'
+          : 'Foto ber-watermark diunduh.',
+        'success'
+      );
     } catch (err) {
       console.error('Unduh gagal:', err);
       toast(`Gagal membuat file JPG: ${err.message || 'kesalahan tidak diketahui'}.`, 'error');
@@ -1612,6 +1686,8 @@
     });
 
     els.btnDownload.addEventListener('click', () => { handleDownload(); });
+    els.btnDownloadWm.addEventListener('click', () => { handleDownloadSingle('wm'); });
+    els.btnDownloadOriginal.addEventListener('click', () => { handleDownloadSingle('original'); });
     els.btnSave.addEventListener('click', () => { handleSave(); });
     els.historyList.addEventListener('click', (event) => { handleHistoryClick(event); });
 

@@ -133,6 +133,10 @@
               </svg>
               Unduh 2 Foto (Geotag + Asli)
             </button>
+            <div class="result-alt" role="group" aria-label="Unduh satu file saja">
+              <button type="button" id="btnDownloadWm" class="btn btn--ghost btn--sm" disabled>Unduh Geotag Saja</button>
+              <button type="button" id="btnDownloadOriginal" class="btn btn--ghost btn--sm" disabled>Unduh Asli Saja</button>
+            </div>
             <button type="button" id="btnSave" class="btn btn--ghost btn--block" disabled>
               <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"/>
@@ -142,7 +146,7 @@
               Simpan ke Riwayat Offline
             </button>
           </div>
-          <p class="hint result-note">Sekali unduh menghasilkan 2 file: foto ber-watermark geotag (JPG kualitas 0.92, sisi terpanjang maksimal 1600 px) dan foto asli tanpa watermark. Bila browser meminta izin unduhan ganda, pilih Izinkan. GPS harus terkunci saat mengunduh atau menyimpan.</p>
+          <p class="hint result-note">Sekali unduh menghasilkan 2 file: foto ber-watermark geotag (JPG kualitas 0.92, sisi terpanjang maksimal 1600 px) dan foto asli tanpa watermark. Bila browser meminta izin unduhan ganda, pilih Izinkan. Bila browser HP hanya mengizinkan satu file per ketukan (misalnya iPhone) atau unduhan kedua diblokir, pakai tombol "Unduh Geotag Saja" dan "Unduh Asli Saja". GPS harus terkunci saat mengunduh foto geotag atau menyimpan.</p>
           <p id="queueInfo" class="queue-info" hidden></p>
         </article>
       </section>

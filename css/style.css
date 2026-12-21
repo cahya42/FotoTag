@@ -586,6 +586,12 @@ textarea:focus {
   margin-top: 10px;
 }
 
+.result-alt {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
 .queue-info {
   margin-top: 10px;
   padding: 10px 12px;
