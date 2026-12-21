@@ -1,0 +1,1590 @@
+/*
+ * GPS Map Camera — aplikasi PWA dokumentasi lapangan (offline-first).
+ *
+ * Alur utama:
+ *   1. watchPosition merekam koordinat (HTTPS/localhost).
+ *   2. Reverse geocoding Nominatim OSM (timeout 8 dtk, fallback offline).
+ *   3. Foto dari kamera/galeri digambar ke Canvas (maks 1600 px) + watermark.
+ *   4. Hasil dapat diunduh sebagai JPG 0.92 atau disimpan ke IndexedDB.
+ *
+ * Tidak ada API key. Semua layanan memakai endpoint publik tanpa kunci.
+ */
+(() => {
+  'use strict';
+
+  // =====================================================================
+  // 1. KONSTANTA
+  // =====================================================================
+  const MAX_DIMENSION = 1600;          // sisi terpanjang kanvas output (px)
+  const JPEG_QUALITY = 0.92;
+  const DB_NAME = 'gps-map-camera';
+  const DB_VERSION = 1;
+  const STORE = 'photos';
+  const LS_NOTE = 'gpsmapcamera.note';
+  const LS_NOTE_LOCK = 'gpsmapcamera.noteLocked';
+  const TZ = 'Asia/Jakarta';           // WIB (UTC+7, tanpa DST)
+  const OFFLINE_ADDRESS = 'Mode Offline (Koordinat saja)';
+  const REVERSE_TIMEOUT_MS = 8000;
+  const TILE_TIMEOUT_MS = 6000;
+  const TILE_ZOOM = 16;
+  const TILE_CACHE_LIMIT = 24;         // cache tile mini-map di memori
+  const WATCH_OPTS = { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 };
+  const REFRESH_OPTS = { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 };
+  const FONT_STACK = '"Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
+  const TOAST_MS = 3800;
+
+  // =====================================================================
+  // 2. ELEMEN & STATE
+  // =====================================================================
+  const els = {};
+
+  const state = {
+    online: typeof navigator.onLine === 'boolean' ? navigator.onLine : true,
+    insecure: false,
+    // GPS
+    position: null,            // { lat, lng, accuracy }
+    posTimestamp: 0,
+    geoDenied: false,
+    geoMessage: '',
+    watchId: null,
+    // Alamat (reverse geocoding)
+    address: '',
+    addressSource: 'none',     // none | loading | online | offline | error
+    geocodeSeq: 0,
+    lastGeocodedAt: 0,
+    lastGeocodedPos: null,
+    // Foto & render
+    photo: null,               // { image, width, height }
+    renderQueued: false,
+    busy: null,                // null | 'download' | 'save'
+    // Mini-map
+    mapBitmap: null,           // { key, bitmap }
+    // Riwayat
+    history: [],
+  };
+
+  const db = { promise: null };
+  const tile = { cache: new Map(), loadingKey: null, failedKey: null };
+  const retry = { geocodeTimer: null, tileTimer: null };
+  const historyUrls = [];
+
+  // =====================================================================
+  // 3. UTILITAS UMUM
+  // =====================================================================
+  function accuracyText(acc) {
+    if (typeof acc !== 'number' || !isFinite(acc)) return '-';
+    return `${Math.max(1, Math.round(acc))} m`;
+  }
+
+  function wibParts(date) {
+    const fmt = new Intl.DateTimeFormat('id-ID', {
+      timeZone: TZ,
+      weekday: 'long',
+      day: 'numeric',
+      month: 'long',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+    const parts = {};
+    for (const p of fmt.formatToParts(date)) parts[p.type] = p.value;
+    if (parts.hour === '24') parts.hour = '00';
+    return parts;
+  }
+
+  function formatDateTimeWib(date) {
+    const p = wibParts(date);
+    return `${p.weekday}, ${p.day} ${p.month} ${p.year} • ${p.hour}.${p.minute} WIB`;
+  }
+
+  function formatShortWib(date) {
+    const p = wibParts(date);
+    return `${p.day} ${p.month} ${p.year} • ${p.hour}.${p.minute} WIB`;
+  }
+
+  function buildFilename(date) {
+    // Nama file memakai tanggal-jam WIB versi angka (stabil untuk nama file).
+    const fmt = new Intl.DateTimeFormat('en-GB', {
+      timeZone: TZ,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+    const p = {};
+    for (const x of fmt.formatToParts(date)) p[x.type] = x.value;
+    const hour = p.hour === '24' ? '00' : p.hour;
+    return `gps-map-camera_${p.year}${p.month}${p.day}_${hour}${p.minute}${p.second}.jpg`;
+  }
+
+  function distanceMeters(a, b) {
+    const R = 6371000;
+    const toRad = (d) => (d * Math.PI) / 180;
+    const dLat = toRad(b.lat - a.lat);
+    const dLng = toRad(b.lng - a.lng);
+    const s =
+      Math.sin(dLat / 2) ** 2 +
+      Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2;
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(s)));
+  }
+
+  function makeId() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+      return window.crypto.randomUUID();
+    }
+    return `id-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  let toastTimer = null;
+  function toast(message, type = 'info') {
+    const el = els.toast;
+    el.textContent = message;
+    el.className = `toast toast--${type}`;
+    el.hidden = false;
+    // Paksa reflow agar animasi muncul kembali saat toast diganti cepat.
+    void el.offsetWidth;
+    el.classList.add('is-visible');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      el.classList.remove('is-visible');
+      setTimeout(() => {
+        if (!el.classList.contains('is-visible')) el.hidden = true;
+      }, 200);
+    }, TOAST_MS);
+  }
+
+  function cacheElements() {
+    const ids = [
+      'gpsBadge', 'tabKamera', 'tabRiwayat', 'queueBadge', 'panelKamera', 'panelRiwayat',
+      'secureWarn', 'permWarn', 'locDot', 'locCoords', 'locAcc', 'locAddress', 'btnRefreshGps',
+      'noteInput', 'noteLock', 'noteHint', 'cameraInput', 'galleryInput', 'btnCamera', 'btnGallery',
+      'mapStatus', 'previewEmpty', 'previewWrap', 'previewCanvas', 'previewMeta', 'btnDownload',
+      'btnSave', 'queueInfo', 'historySummary', 'historyEmpty', 'historyList', 'toast',
+    ];
+    for (const id of ids) els[id] = document.getElementById(id);
+  }
+
+  // =====================================================================
+  // 4. INDEXEDDB & RIWAYAT OFFLINE
+  // =====================================================================
+  function openDb() {
+    if (db.promise) return db.promise;
+    db.promise = new Promise((resolve, reject) => {
+      if (!('indexedDB' in window)) {
+        reject(new Error('Browser tidak mendukung IndexedDB'));
+        return;
+      }
+      let req;
+      try {
+        req = indexedDB.open(DB_NAME, DB_VERSION);
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      req.onupgradeneeded = () => {
+        const database = req.result;
+        if (!database.objectStoreNames.contains(STORE)) {
+          const store = database.createObjectStore(STORE, { keyPath: 'id' });
+          store.createIndex('createdAt', 'createdAt', { unique: false });
+        }
+      };
+      req.onsuccess = () => {
+        const database = req.result;
+        database.onversionchange = () => database.close();
+        resolve(database);
+      };
+      req.onerror = () => reject(req.error || new Error('Gagal membuka basis data offline'));
+      req.onblocked = () => reject(new Error('Basis data offline sedang dipakai tab lain'));
+    });
+    return db.promise;
+  }
+
+  async function dbGetAll() {
+    const database = await openDb();
+    return new Promise((resolve, reject) => {
+      const tx = database.transaction(STORE, 'readonly');
+      const req = tx.objectStore(STORE).getAll();
+      tx.oncomplete = () => resolve(Array.from(req.result || []));
+      tx.onerror = () => reject(tx.error || new Error('Gagal membaca riwayat'));
+      tx.onabort = () => reject(tx.error || new Error('Gagal membaca riwayat'));
+    });
+  }
+
+  async function dbAdd(record) {
+    const database = await openDb();
+    return new Promise((resolve, reject) => {
+      const tx = database.transaction(STORE, 'readwrite');
+      tx.objectStore(STORE).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Gagal menyimpan foto'));
+      tx.onabort = () => reject(tx.error || new Error('Gagal menyimpan foto'));
+    });
+  }
+
+  async function dbDelete(id) {
+    const database = await openDb();
+    return new Promise((resolve, reject) => {
+      const tx = database.transaction(STORE, 'readwrite');
+      tx.objectStore(STORE).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Gagal menghapus foto'));
+      tx.onabort = () => reject(tx.error || new Error('Gagal menghapus foto'));
+    });
+  }
+
+  function updateQueueUI() {
+    const count = state.history.length;
+    els.queueBadge.textContent = count > 99 ? '99+' : String(count);
+    els.queueBadge.hidden = count === 0;
+    if (count > 0) {
+      els.queueInfo.hidden = false;
+      els.queueInfo.textContent =
+        `Antrean offline: ${count} foto tersimpan di perangkat ini. Buka tab Riwayat untuk mengunduh ulang atau menghapus.`;
+    } else {
+      els.queueInfo.hidden = true;
+      els.queueInfo.textContent = '';
+    }
+  }
+
+  async function refreshHistory() {
+    try {
+      const records = await dbGetAll();
+      records.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      state.history = records;
+      renderHistory();
+      updateQueueUI();
+    } catch (err) {
+      console.error('Gagal membaca riwayat:', err);
+      state.history = [];
+      renderHistory();
+      updateQueueUI();
+      toast(`Gagal membaca riwayat offline: ${err.message || 'kesalahan tidak diketahui'}.`, 'error');
+    }
+  }
+
+  function renderHistory() {
+    for (const url of historyUrls) URL.revokeObjectURL(url);
+    historyUrls.length = 0;
+    els.historyList.textContent = '';
+
+    const records = state.history;
+    els.historySummary.textContent = records.length
+      ? `${records.length} foto tersimpan di perangkat ini`
+      : 'Belum ada foto tersimpan';
+    els.historyEmpty.hidden = records.length > 0;
+    els.historyList.hidden = records.length === 0;
+
+    for (const rec of records) {
+      const li = document.createElement('li');
+      li.className = 'history-item';
+      li.dataset.id = rec.id;
+
+      const created = new Date(rec.createdAt || Date.now());
+      const timeLabel = rec.datetimeText || formatDateTimeWib(created);
+
+      const img = document.createElement('img');
+      img.className = 'history-thumb';
+      img.alt = `Foto ${timeLabel}`;
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      if (rec.blob instanceof Blob) {
+        const url = URL.createObjectURL(rec.blob);
+        historyUrls.push(url);
+        img.src = url;
+      }
+
+      const body = document.createElement('div');
+      body.className = 'history-body';
+
+      const time = document.createElement('p');
+      time.className = 'history-time';
+      time.textContent = timeLabel;
+
+      const coords = document.createElement('p');
+      coords.className = 'history-coords';
+      coords.textContent =
+        `${Number(rec.lat).toFixed(6)}, ${Number(rec.lng).toFixed(6)} • ±${accuracyText(rec.accuracy)}`;
+
+      body.append(time, coords);
+
+      if (rec.address) {
+        const addr = document.createElement('p');
+        addr.className = 'history-address';
+        addr.textContent = rec.address;
+        body.append(addr);
+      }
+      if (rec.note) {
+        const note = document.createElement('p');
+        note.className = 'history-note';
+        note.textContent = `Catatan: ${rec.note}`;
+        body.append(note);
+      }
+
+      const actions = document.createElement('div');
+      actions.className = 'history-actions';
+
+      const btnDl = document.createElement('button');
+      btnDl.type = 'button';
+      btnDl.className = 'btn btn--primary btn--sm';
+      btnDl.dataset.action = 'download';
+      btnDl.textContent = 'Unduh Ulang';
+
+      const btnDel = document.createElement('button');
+      btnDel.type = 'button';
+      btnDel.className = 'btn btn--danger btn--sm';
+      btnDel.dataset.action = 'delete';
+      btnDel.textContent = 'Hapus';
+
+      actions.append(btnDl, btnDel);
+      body.append(actions);
+      li.append(img, body);
+      els.historyList.append(li);
+    }
+  }
+
+  async function handleHistoryClick(event) {
+    const btn = event.target.closest('button[data-action]');
+    if (!btn) return;
+    const item = btn.closest('.history-item');
+    const id = item && item.dataset.id;
+    if (!id) return;
+    const rec = state.history.find((r) => r.id === id);
+    if (!rec) return;
+
+    if (btn.dataset.action === 'download') {
+      if (!(rec.blob instanceof Blob)) {
+        toast('File foto tidak ditemukan di riwayat.', 'error');
+        return;
+      }
+      triggerDownload(rec.blob, rec.filename || buildFilename(new Date(rec.createdAt || Date.now())));
+      toast('Foto diunduh ulang dari riwayat offline.', 'success');
+      return;
+    }
+
+    if (btn.dataset.action === 'delete') {
+      const ok = window.confirm('Hapus foto ini dari riwayat offline? Foto yang sudah diunduh ke perangkat tidak terpengaruh.');
+      if (!ok) return;
+      btn.disabled = true;
+      try {
+        await dbDelete(id);
+        toast('Foto dihapus dari riwayat offline.', 'success');
+        await refreshHistory();
+      } catch (err) {
+        console.error('Gagal menghapus foto:', err);
+        btn.disabled = false;
+        toast(`Gagal menghapus foto: ${err.message || 'kesalahan tidak diketahui'}.`, 'error');
+      }
+    }
+  }
+
+  function triggerDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.rel = 'noopener';
+    document.body.append(a);
+    a.click();
+    a.remove();
+    // Beri waktu browser memulai unduhan sebelum URL dilepas.
+    setTimeout(() => URL.revokeObjectURL(url), 15000);
+  }
+
+  // =====================================================================
+  // 5. GPS, STATUS, REVERSE GEOCODING, MINI-MAP
+  // =====================================================================
+  function renderPermWarn() {
+    if (state.geoMessage) {
+      els.permWarn.textContent = state.geoMessage;
+      els.permWarn.hidden = false;
+    } else {
+      els.permWarn.hidden = true;
+      els.permWarn.textContent = '';
+    }
+  }
+
+  function updateStatusUI() {
+    let text;
+    let cls;
+    if (state.geoDenied) {
+      text = 'Izin GPS Gagal';
+      cls = 'badge--error';
+    } else if (!state.online) {
+      text = 'Mode Offline';
+      cls = 'badge--offline';
+    } else if (state.position) {
+      text = 'GPS Terkunci';
+      cls = 'badge--locked';
+    } else {
+      text = 'Mencari GPS';
+      cls = 'badge--searching';
+    }
+    els.gpsBadge.textContent = text;
+    els.gpsBadge.className = `badge ${cls}`;
+  }
+
+  function updateLocationUI() {
+    const pos = state.position;
+    if (pos) {
+      els.locCoords.textContent = `${pos.lat.toFixed(6)}, ${pos.lng.toFixed(6)}`;
+      els.locAcc.textContent = pos.accuracy == null ? '-' : `±${accuracyText(pos.accuracy)}`;
+      els.locAddress.textContent = state.address || (state.online ? 'Mencari alamat…' : OFFLINE_ADDRESS);
+      els.locDot.classList.add('is-active');
+    } else {
+      els.locCoords.textContent = '-';
+      els.locAcc.textContent = '-';
+      els.locAddress.textContent = state.online ? 'Menunggu sinyal GPS…' : OFFLINE_ADDRESS;
+      els.locDot.classList.remove('is-active');
+    }
+  }
+
+  function updateMapHint() {
+    const pos = state.position;
+    if (!pos) {
+      els.mapStatus.textContent = '';
+      return;
+    }
+    const t = tileKeyFor(pos);
+    if (state.mapBitmap && state.mapBitmap.key === t.key) {
+      els.mapStatus.textContent = 'Mini-map aktif';
+    } else if (tile.loadingKey === t.key) {
+      els.mapStatus.textContent = 'Memuat mini-map…';
+    } else if (!state.online) {
+      els.mapStatus.textContent = 'Mini-map offline';
+    } else if (tile.failedKey === t.key) {
+      els.mapStatus.textContent = 'Mini-map gagal dimuat';
+    } else {
+      els.mapStatus.textContent = 'Mini-map menunggu…';
+    }
+  }
+
+  function startGeolocation() {
+    if (state.insecure) {
+      state.geoDenied = true;
+      state.geoMessage = 'Kamera dan GPS butuh koneksi aman (HTTPS atau localhost). Buka aplikasi lewat https:// lalu izinkan lokasi.';
+      renderPermWarn();
+      updateStatusUI();
+      return;
+    }
+    if (!('geolocation' in navigator)) {
+      state.geoDenied = true;
+      state.geoMessage = 'Browser ini tidak mendukung GPS (Geolocation API).';
+      renderPermWarn();
+      updateStatusUI();
+      return;
+    }
+    try {
+      state.watchId = navigator.geolocation.watchPosition(
+        (p) => handlePosition(p, false),
+        handleGeoError,
+        WATCH_OPTS
+      );
+    } catch (err) {
+      console.error('watchPosition gagal dimulai:', err);
+      state.geoDenied = true;
+      state.geoMessage = 'GPS tidak bisa dimulai di browser ini.';
+      renderPermWarn();
+      updateStatusUI();
+    }
+  }
+
+  function handleGeoError(err) {
+    const code = err && err.code;
+    if (code === 1) {
+      state.geoDenied = true;
+      state.geoMessage = 'Izin lokasi ditolak. Aktifkan izin lokasi untuk situs ini di pengaturan browser, lalu tekan "Perbarui GPS".';
+    } else if (code === 2) {
+      state.geoMessage = 'Lokasi tidak tersedia. Pastikan GPS aktif, lalu tekan "Perbarui GPS".';
+    } else {
+      // Timeout (code 3): watchPosition akan mencoba lagi otomatis.
+      if (!state.geoDenied) state.geoMessage = '';
+    }
+    renderPermWarn();
+    updateStatusUI();
+  }
+
+  function handlePosition(p, forceGeocode) {
+    const c = p.coords;
+    const lat = Number(c.latitude);
+    const lng = Number(c.longitude);
+    if (!isFinite(lat) || !isFinite(lng)) return;
+    state.position = {
+      lat,
+      lng,
+      accuracy: typeof c.accuracy === 'number' && isFinite(c.accuracy) ? c.accuracy : null,
+    };
+    state.posTimestamp = p.timestamp || Date.now();
+    state.geoDenied = false;
+    state.geoMessage = '';
+    renderPermWarn();
+    updateStatusUI();
+    updateLocationUI();
+    geocodeCurrent(!!forceGeocode).catch((err) => console.error('Geocoding error:', err));
+    ensureMapTile();
+    queueRender();
+  }
+
+  async function refreshGps() {
+    if (state.insecure) {
+      toast('GPS butuh HTTPS atau localhost.', 'error');
+      return;
+    }
+    if (!('geolocation' in navigator)) {
+      toast('Browser ini tidak mendukung GPS.', 'error');
+      return;
+    }
+    if (els.btnRefreshGps.disabled) return;
+    els.btnRefreshGps.disabled = true;
+    els.btnRefreshGps.textContent = 'Memperbarui GPS…';
+    try {
+      const p = await new Promise((resolve, reject) => {
+        navigator.geolocation.getCurrentPosition(resolve, reject, REFRESH_OPTS);
+      });
+      handlePosition(p, true);
+      toast('Posisi GPS diperbarui.', 'success');
+    } catch (err) {
+      const code = err && err.code;
+      if (code === 1) {
+        state.geoDenied = true;
+        state.geoMessage = 'Izin lokasi ditolak. Aktifkan izin lokasi untuk situs ini di pengaturan browser, lalu tekan "Perbarui GPS".';
+        renderPermWarn();
+        updateStatusUI();
+        toast('Izin GPS ditolak.', 'error');
+      } else if (code === 2) {
+        state.geoMessage = 'Lokasi tidak tersedia. Pastikan GPS aktif, lalu tekan "Perbarui GPS".';
+        renderPermWarn();
+        updateStatusUI();
+        toast('Lokasi tidak tersedia. Pastikan GPS aktif.', 'error');
+      } else {
+        toast('GPS belum merespons (timeout). Coba lagi di area terbuka.', 'error');
+      }
+    } finally {
+      els.btnRefreshGps.disabled = false;
+      els.btnRefreshGps.textContent = 'Perbarui GPS';
+    }
+  }
+
+  // ---------- Reverse geocoding (Nominatim OSM) ----------
+  function pickFirst(...values) {
+    for (const v of values) {
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return '';
+  }
+
+  function buildShortAddress(data) {
+    if (!data || typeof data !== 'object') return '';
+    const a = data.address || {};
+    const road = pickFirst(a.road, a.pedestrian, a.footway, a.cycleway, a.path, a.residential);
+    const village = pickFirst(a.village, a.neighbourhood, a.hamlet, a.suburb, a.quarter, a.allotments);
+    const district = pickFirst(a.city_district, a.district, a.municipality, a.subdistrict, a.borough);
+    const city = pickFirst(a.city, a.town, a.county);
+    const region = pickFirst(a.state, a.region, a.province);
+    const postcode = pickFirst(a.postcode);
+
+    const parts = [];
+    const add = (v) => { if (v && !parts.includes(v)) parts.push(v); };
+    if (road) add(road);
+    add(village);
+    if (district && district !== village) add(district);
+    if (city && city !== district) add(city);
+    if (parts.length < 2) add(region);
+
+    let out = parts.join(', ');
+    if (postcode) out = out ? `${out} ${postcode}` : postcode;
+    if (!out && typeof data.display_name === 'string') {
+      out = data.display_name.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 4).join(', ');
+    }
+    return out;
+  }
+
+  async function reverseGeocode(lat, lng) {
+    const url = new URL('https://nominatim.openstreetmap.org/reverse');
+    url.searchParams.set('format', 'jsonv2');
+    url.searchParams.set('lat', lat.toFixed(7));
+    url.searchParams.set('lon', lng.toFixed(7));
+    url.searchParams.set('zoom', '18');
+    url.searchParams.set('addressdetails', '1');
+    url.searchParams.set('accept-language', 'id');
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REVERSE_TIMEOUT_MS);
+    try {
+      const res = await fetch(url.toString(), {
+        method: 'GET',
+        signal: controller.signal,
+        credentials: 'omit',
+      });
+      if (!res.ok) throw new Error(`Nominatim HTTP ${res.status}`);
+      const data = await res.json();
+      if (data && data.error) return '';
+      return buildShortAddress(data);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function clearGeocodeRetry() {
+    if (retry.geocodeTimer) {
+      clearTimeout(retry.geocodeTimer);
+      retry.geocodeTimer = null;
+    }
+  }
+
+  // Coba ulang alamat otomatis bila sebelumnya gagal karena gangguan jaringan.
+  function scheduleGeocodeRetry() {
+    clearGeocodeRetry();
+    retry.geocodeTimer = setTimeout(() => {
+      retry.geocodeTimer = null;
+      if (navigator.onLine && state.position && state.addressSource === 'error') {
+        geocodeCurrent(true).catch((err) => console.error('Geocoding retry error:', err));
+      }
+    }, 15000);
+  }
+
+  async function geocodeCurrent(force) {
+    const pos = state.position;
+    if (!pos) return;
+
+    if (!navigator.onLine) {
+      state.geocodeSeq++;
+      clearGeocodeRetry();
+      state.address = OFFLINE_ADDRESS;
+      state.addressSource = 'offline';
+      state.lastGeocodedPos = null;
+      updateLocationUI();
+      queueRender();
+      return;
+    }
+
+    // Hemat kuota Nominatim: lewati bila masih di titik yang sama (< 20 m, < 60 dtk).
+    if (
+      !force &&
+      state.addressSource === 'online' &&
+      state.lastGeocodedPos &&
+      distanceMeters(pos, state.lastGeocodedPos) < 20 &&
+      Date.now() - state.lastGeocodedAt < 60000
+    ) {
+      return;
+    }
+
+    const seq = ++state.geocodeSeq;
+    const hadOnlineAddress = state.addressSource === 'online';
+    if (!hadOnlineAddress) {
+      state.address = 'Mencari alamat…';
+      state.addressSource = 'loading';
+      updateLocationUI();
+      queueRender();
+    }
+
+    try {
+      const address = await reverseGeocode(pos.lat, pos.lng);
+      if (seq !== state.geocodeSeq) return;
+      if (address) {
+        state.address = address;
+        state.addressSource = 'online';
+        state.lastGeocodedAt = Date.now();
+        state.lastGeocodedPos = { lat: pos.lat, lng: pos.lng };
+        clearGeocodeRetry();
+      } else {
+        state.address = 'Alamat tidak ditemukan (Koordinat saja)';
+        state.addressSource = 'none';
+      }
+    } catch (err) {
+      if (seq !== state.geocodeSeq) return;
+      console.warn('Reverse geocoding gagal:', err);
+      if (!navigator.onLine) {
+        state.address = OFFLINE_ADDRESS;
+        state.addressSource = 'offline';
+      } else {
+        state.address = err && err.name === 'AbortError'
+          ? 'Alamat gagal dimuat: timeout (Koordinat saja)'
+          : 'Alamat gagal dimuat (Koordinat saja)';
+        state.addressSource = 'error';
+        scheduleGeocodeRetry();
+      }
+    }
+
+    updateLocationUI();
+    queueRender();
+  }
+
+  // ---------- Mini-map statis (tile OpenStreetMap) ----------
+  function tileKeyFor(pos) {
+    const z = TILE_ZOOM;
+    const n = 2 ** z;
+    const lat = Math.max(-85.0511, Math.min(85.0511, pos.lat));
+    const fx = ((pos.lng + 180) / 360) * n;
+    const latRad = (lat * Math.PI) / 180;
+    const fy = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n;
+    const x = Math.floor(fx);
+    const y = Math.floor(fy);
+    return { key: `${z}/${x}/${y}`, z, x, y, px: (fx - x) * 256, py: (fy - y) * 256 };
+  }
+
+  async function fetchTile(t) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), TILE_TIMEOUT_MS);
+    try {
+      const res = await fetch(`https://tile.openstreetmap.org/${t.z}/${t.x}/${t.y}.png`, {
+        mode: 'cors',
+        credentials: 'omit',
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`Tile HTTP ${res.status}`);
+      return res;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function decodeTile(res) {
+    const blob = await res.blob();
+    if ('createImageBitmap' in window) {
+      try {
+        return await createImageBitmap(blob);
+      } catch (_) {
+        // lanjut ke fallback elemen Image
+      }
+    }
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Tile tidak bisa didekode')); };
+      img.src = url;
+    });
+  }
+
+  function pruneTileCache(keepKey) {
+    while (tile.cache.size > TILE_CACHE_LIMIT) {
+      const oldest = tile.cache.keys().next().value;
+      if (oldest === keepKey) break;
+      const bmp = tile.cache.get(oldest);
+      tile.cache.delete(oldest);
+      if (bmp && typeof bmp.close === 'function') {
+        try { bmp.close(); } catch (_) { /* abaikan */ }
+      }
+    }
+  }
+
+  function clearTileRetry() {
+    if (retry.tileTimer) {
+      clearTimeout(retry.tileTimer);
+      retry.tileTimer = null;
+    }
+  }
+
+  // Coba ulang tile yang gagal (misalnya saat sinyal sedang buruk).
+  function scheduleTileRetry(key) {
+    clearTileRetry();
+    retry.tileTimer = setTimeout(() => {
+      retry.tileTimer = null;
+      if (navigator.onLine && state.position && tileKeyFor(state.position).key === key) {
+        tile.failedKey = null;
+        ensureMapTile();
+      }
+    }, 20000);
+  }
+
+  async function ensureMapTile() {
+    const pos = state.position;
+    if (!pos) {
+      state.mapBitmap = null;
+      tile.loadingKey = null;
+      updateMapHint();
+      queueRender();
+      return;
+    }
+
+    const t = tileKeyFor(pos);
+    state.mapBitmap = null;
+
+    if (tile.cache.has(t.key)) {
+      state.mapBitmap = { key: t.key, bitmap: tile.cache.get(t.key) };
+      tile.failedKey = null;
+      clearTileRetry();
+      updateMapHint();
+      queueRender();
+      return;
+    }
+
+    if (!navigator.onLine) {
+      clearTileRetry();
+      tile.failedKey = null;
+      updateMapHint();
+      queueRender();
+      return;
+    }
+
+    if (tile.loadingKey === t.key) {
+      updateMapHint();
+      return;
+    }
+    if (tile.failedKey === t.key) {
+      updateMapHint();
+      queueRender();
+      return;
+    }
+
+    tile.loadingKey = t.key;
+    updateMapHint();
+    queueRender();
+
+    try {
+      const res = await fetchTile(t);
+      const bitmap = await decodeTile(res);
+      tile.cache.set(t.key, bitmap);
+      pruneTileCache(t.key);
+      tile.failedKey = null;
+      clearTileRetry();
+      const cur = state.position;
+      if (cur && tileKeyFor(cur).key === t.key) {
+        state.mapBitmap = { key: t.key, bitmap };
+      }
+    } catch (err) {
+      console.warn('Tile mini-map gagal dimuat:', err);
+      tile.failedKey = t.key;
+      scheduleTileRetry(t.key);
+    } finally {
+      if (tile.loadingKey === t.key) tile.loadingKey = null;
+      updateMapHint();
+      queueRender();
+    }
+  }
+
+  // =====================================================================
+  // 6. WATERMARK (HTML5 CANVAS)
+  // =====================================================================
+  function roundRectPath(ctx, x, y, w, h, r) {
+    const rr = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.lineTo(x + w - rr, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+    ctx.lineTo(x + w, y + h - rr);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+    ctx.lineTo(x + rr, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+    ctx.lineTo(x, y + rr);
+    ctx.quadraticCurveTo(x, y, x + rr, y);
+    ctx.closePath();
+  }
+
+  // Potong teks satu baris dengan elipsis bila melebihi lebar.
+  function ellipsizeToWidth(ctx, text, maxWidth) {
+    const s = String(text || '');
+    if (ctx.measureText(s).width <= maxWidth) return s;
+    const ell = '…';
+    let cut = s;
+    while (cut.length > 1 && ctx.measureText(cut + ell).width > maxWidth) {
+      cut = cut.slice(0, -1);
+    }
+    return `${cut.replace(/[\s,.;:-]+$/, '')}${ell}`;
+  }
+
+  /**
+   * Bungkus teks per kata ke dalam maksimal maxLines baris.
+   * Kata yang lebih lebar dari kolom dipotong per karakter.
+   * Bila melebihi maxLines, baris terakhir diberi elipsis.
+   */
+  function wrapText(ctx, text, maxWidth, maxLines) {
+    const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+    const lines = [];
+    let cur = '';
+    let overflow = false;
+    const fits = (s) => ctx.measureText(s).width <= maxWidth;
+    const flush = () => { lines.push(cur); cur = ''; };
+
+    outer:
+    for (let i = 0; i < words.length; i++) {
+      let word = words[i];
+      while (!fits(word)) {
+        if (cur) {
+          flush();
+          if (lines.length > maxLines) { overflow = true; break outer; }
+        }
+        let chunk = '';
+        for (const ch of word) {
+          if (chunk && !fits(chunk + ch)) break;
+          chunk += ch;
+        }
+        if (!chunk) chunk = word.slice(0, 1);
+        lines.push(chunk);
+        if (lines.length > maxLines) { overflow = true; break outer; }
+        word = word.slice(chunk.length);
+        if (!word) break;
+      }
+      if (!word) continue;
+
+      const test = cur ? `${cur} ${word}` : word;
+      if (fits(test)) {
+        cur = test;
+      } else {
+        flush();
+        if (lines.length > maxLines) { overflow = true; break; }
+        cur = word;
+      }
+    }
+    if (!overflow && cur) flush();
+
+    const truncated = overflow || lines.length > maxLines;
+    const result = lines.slice(0, maxLines);
+    if (result.length === 0) return { lines: [], truncated: false };
+    if (truncated) {
+      result[result.length - 1] = ellipsizeToWidth(ctx, result[result.length - 1], maxWidth);
+    }
+    return { lines: result, truncated };
+  }
+
+  function drawPin(ctx, tipX, tipY, r) {
+    // r = radius kepala pin. Tinggi total pin = 3.33 * r, ujung bawah di (tipX, tipY).
+    const headCy = tipY - r * 2.333;
+    ctx.save();
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+    ctx.shadowBlur = r * 0.7;
+    ctx.shadowOffsetY = r * 0.18;
+    ctx.fillStyle = '#ff3b30';
+    ctx.beginPath();
+    ctx.arc(tipX, headCy, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(tipX - r * 0.9, tipY - r * 1.9);
+    ctx.lineTo(tipX + r * 0.9, tipY - r * 1.9);
+    ctx.lineTo(tipX, tipY);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+    ctx.save();
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(tipX, headCy, r * 0.42, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  /**
+   * Gambar kotak mini-map di kiri watermark.
+   * tile = { bitmap, px, py } bila tile OSM tersedia; null = placeholder aman (offline).
+   */
+  function drawMiniMap(ctx, x, y, size, tileData, radius, s) {
+    ctx.save();
+    roundRectPath(ctx, x, y, size, size, radius);
+    ctx.clip();
+
+    if (tileData && tileData.bitmap) {
+      ctx.drawImage(tileData.bitmap, 0, 0, 256, 256, x, y, size, size);
+      const px = x + (tileData.px / 256) * size;
+      const py = y + (tileData.py / 256) * size;
+      drawPin(ctx, px, py, size * 0.075);
+
+      // Atribusi wajib untuk tile OpenStreetMap.
+      const attrFont = Math.max(7, Math.round(size * 0.085));
+      ctx.font = `600 ${attrFont}px ${FONT_STACK}`;
+      ctx.textBaseline = 'alphabetic';
+      ctx.textAlign = 'right';
+      const label = '© OpenStreetMap';
+      const tw = ctx.measureText(label).width;
+      const boxH = attrFont * 1.5;
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.58)';
+      ctx.fillRect(x + size - tw - attrFont * 0.8, y + size - boxH, tw + attrFont * 0.8, boxH);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.fillText(label, x + size - attrFont * 0.4, y + size - attrFont * 0.35);
+    } else {
+      // Placeholder aman saat offline atau tile gagal dimuat.
+      const g = ctx.createLinearGradient(x, y, x + size, y + size);
+      g.addColorStop(0, '#16294a');
+      g.addColorStop(1, '#0b1729');
+      ctx.fillStyle = g;
+      ctx.fillRect(x, y, size, size);
+
+      ctx.strokeStyle = 'rgba(120, 170, 255, 0.16)';
+      ctx.lineWidth = Math.max(1, size * 0.008);
+      const step = size / 4;
+      ctx.beginPath();
+      for (let i = 1; i < 4; i++) {
+        ctx.moveTo(x + i * step, y);
+        ctx.lineTo(x + i * step, y + size);
+        ctx.moveTo(x, y + i * step);
+        ctx.lineTo(x + size, y + i * step);
+      }
+      ctx.stroke();
+
+      drawPin(ctx, x + size * 0.5, y + size * 0.5, size * 0.085);
+
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'alphabetic';
+      const fs = Math.max(8, Math.round(size * 0.115));
+      ctx.font = `600 ${fs}px ${FONT_STACK}`;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.82)';
+      ctx.fillText('Peta offline', x + size / 2, y + size - fs * 0.4);
+    }
+    ctx.restore();
+
+    // Bingkai tipis di sekeliling mini-map.
+    ctx.save();
+    roundRectPath(ctx, x, y, size, size, radius);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+    ctx.lineWidth = Math.max(1, 2 * s);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  /**
+   * Gambar watermark di bagian bawah kanvas W x H.
+   * info = { datetime, coords, address, note, tile }
+   */
+  function drawWatermark(ctx, W, H, info) {
+    const s = W / 1600; // skala relatif terhadap kanvas 1600 px
+    const pad = Math.max(8, Math.round(30 * s));
+    const barW = Math.max(4, Math.round(11 * s));
+    const innerPad = Math.max(8, Math.round(22 * s));
+    const gap = Math.max(8, Math.round(22 * s));
+    const radius = Math.max(4, Math.round(12 * s));
+
+    const f1 = Math.max(12, Math.round(50 * s));
+    const f2 = Math.max(11, Math.round(38 * s));
+    const f3 = Math.max(10, Math.round(31 * s));
+    const f4 = f3;
+    const lh1 = Math.round(f1 * 1.3);
+    const lh2 = Math.round(f2 * 1.34);
+    const lh3 = Math.round(f3 * 1.32);
+    const lh4 = Math.round(f4 * 1.32);
+    const blockGap = Math.max(2, Math.round(5 * s));
+
+    const boxX = pad;
+    const boxW = W - pad * 2;
+    const mapSize = Math.round(Math.max(44, Math.min(W * 0.2, 320 * s, H * 0.26)));
+    const textColW = Math.max(40, boxW - barW - innerPad * 2 - gap - mapSize);
+
+    ctx.save();
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'left';
+
+    // Siapkan semua baris teks lebih dulu untuk menghitung tinggi kotak.
+    ctx.font = `700 ${f1}px ${FONT_STACK}`;
+    const titleLine = ellipsizeToWidth(ctx, info.datetime, textColW);
+
+    ctx.font = `600 ${f2}px ${FONT_STACK}`;
+    const coordLine = ellipsizeToWidth(ctx, info.coords, textColW);
+
+    ctx.font = `500 ${f3}px ${FONT_STACK}`;
+    const addr = wrapText(ctx, info.address, textColW, 3);
+
+    let note = { lines: [] };
+    if (info.note) {
+      ctx.font = `600 ${f4}px ${FONT_STACK}`;
+      note = wrapText(ctx, `Catatan: ${info.note}`, textColW, 2);
+    }
+
+    const addrH = addr.lines.length * lh3;
+    const noteH = note.lines.length ? blockGap + note.lines.length * lh4 : 0;
+    const textH = lh1 + blockGap + lh2 + blockGap + addrH + noteH;
+
+    const boxH = Math.max(textH, mapSize) + innerPad * 2;
+    const boxY = H - pad - boxH;
+
+    // Kotak gelap semi-transparan.
+    roundRectPath(ctx, boxX, boxY, boxW, boxH, radius);
+    ctx.fillStyle = 'rgba(6, 12, 24, 0.74)';
+    ctx.fill();
+
+    // Isi kotak: gradasi halus + aksen biru di sisi kiri (di-clip ke bentuk kotak).
+    ctx.save();
+    ctx.clip();
+    const grad = ctx.createLinearGradient(boxX, 0, boxX + boxW, 0);
+    grad.addColorStop(0, 'rgba(6, 12, 24, 0.28)');
+    grad.addColorStop(0.6, 'rgba(6, 12, 24, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(boxX, boxY, boxW, boxH);
+    ctx.fillStyle = '#2f9bff';
+    ctx.fillRect(boxX, boxY, barW, boxH);
+    ctx.restore();
+
+    // Mini-map di kiri.
+    const contentX = boxX + barW + innerPad;
+    const mapY = boxY + (boxH - mapSize) / 2;
+    drawMiniMap(ctx, contentX, mapY, mapSize, info.tile, Math.max(2, radius * 0.75), s);
+
+    // Kolom teks di kanan mini-map.
+    const textX = contentX + mapSize + gap;
+    let y = boxY + (boxH - textH) / 2;
+
+    // Baris 1: hari, tanggal, jam WIB (bold).
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `700 ${f1}px ${FONT_STACK}`;
+    ctx.fillText(titleLine, textX, y);
+    y += lh1 + blockGap;
+
+    // Baris 2: koordinat & akurasi.
+    ctx.fillStyle = '#a9d6ff';
+    ctx.font = `600 ${f2}px ${FONT_STACK}`;
+    ctx.fillText(coordLine, textX, y);
+    y += lh2 + blockGap;
+
+    // Baris 3: alamat (maks 3 baris).
+    ctx.fillStyle = '#eef4fc';
+    ctx.font = `500 ${f3}px ${FONT_STACK}`;
+    for (const line of addr.lines) {
+      ctx.fillText(line, textX, y);
+      y += lh3;
+    }
+
+    // Baris 4: catatan proyek (bila diisi, maks 2 baris).
+    if (note.lines.length) {
+      y += blockGap;
+      ctx.fillStyle = '#ffd166';
+      ctx.font = `600 ${f4}px ${FONT_STACK}`;
+      for (const line of note.lines) {
+        ctx.fillText(line, textX, y);
+        y += lh4;
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // =====================================================================
+  // 7. FOTO, PREVIEW, UNDUH & SIMPAN
+  // =====================================================================
+  function outputSize(photo) {
+    const scale = Math.min(1, MAX_DIMENSION / Math.max(photo.width, photo.height));
+    return {
+      width: Math.max(1, Math.round(photo.width * scale)),
+      height: Math.max(1, Math.round(photo.height * scale)),
+      scaled: scale < 1,
+    };
+  }
+
+  function buildWatermarkInfo() {
+    const pos = state.position;
+    const when = new Date(pos ? state.posTimestamp || Date.now() : Date.now());
+    let tileData = null;
+    if (pos && state.mapBitmap) {
+      const t = tileKeyFor(pos);
+      if (t.key === state.mapBitmap.key) {
+        tileData = { bitmap: state.mapBitmap.bitmap, px: t.px, py: t.py };
+      }
+    }
+    return {
+      datetime: formatDateTimeWib(when),
+      coords: pos
+        ? `${pos.lat.toFixed(6)}, ${pos.lng.toFixed(6)}  •  ±${accuracyText(pos.accuracy)}`
+        : 'Lokasi belum tersedia',
+      address: pos
+        ? (state.address || 'Mencari alamat…')
+        : (state.online ? 'Menunggu sinyal GPS…' : OFFLINE_ADDRESS),
+      note: els.noteInput.value.trim(),
+      tile: tileData,
+    };
+  }
+
+  let renderScheduled = false;
+  function queueRender() {
+    if (!state.photo || renderScheduled) return;
+    renderScheduled = true;
+    requestAnimationFrame(() => {
+      renderScheduled = false;
+      renderPreview().catch((err) => {
+        console.error('Render pratinjau gagal:', err);
+        toast('Gagal memperbarui pratinjau watermark.', 'error');
+      });
+    });
+  }
+
+  async function renderPreview() {
+    const photo = state.photo;
+    if (!photo) return;
+    const { width: W, height: H, scaled } = outputSize(photo);
+    const canvas = els.previewCanvas;
+    if (canvas.width !== W) canvas.width = W;
+    if (canvas.height !== H) canvas.height = H;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas 2D tidak tersedia');
+    ctx.clearRect(0, 0, W, H);
+    ctx.drawImage(photo.image, 0, 0, W, H);
+    drawWatermark(ctx, W, H, buildWatermarkInfo());
+
+    els.previewEmpty.hidden = true;
+    els.previewWrap.hidden = false;
+    els.previewMeta.hidden = false;
+    els.previewMeta.textContent = scaled
+      ? `${W} × ${H} px (asli ${photo.width} × ${photo.height}, diperkecil ke maks ${MAX_DIMENSION} px) • Output JPG kualitas ${JPEG_QUALITY}`
+      : `${W} × ${H} px • Output JPG kualitas ${JPEG_QUALITY}`;
+  }
+
+  // Render ulang pada kanvas baru (resolusi penuh) lalu ekspor ke Blob JPG.
+  async function composeBlob() {
+    const photo = state.photo;
+    if (!photo) throw new Error('Belum ada foto');
+    const { width: W, height: H } = outputSize(photo);
+    const info = buildWatermarkInfo();
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas 2D tidak tersedia');
+    ctx.drawImage(photo.image, 0, 0, W, H);
+    drawWatermark(ctx, W, H, info);
+    const blob = await new Promise((resolve, reject) => {
+      canvas.toBlob((b) => {
+        if (b) resolve(b);
+        else reject(new Error('Gagal mengodekan gambar JPG'));
+      }, 'image/jpeg', JPEG_QUALITY);
+    });
+    return { blob, width: W, height: H, info };
+  }
+
+  function syncActionButtons() {
+    const hasPhoto = !!state.photo;
+    els.btnDownload.disabled = !hasPhoto || !!state.busy;
+    els.btnSave.disabled = !hasPhoto || !!state.busy;
+    els.btnDownload.textContent = '';
+    els.btnDownload.append(
+      makeButtonIcon('download'),
+      state.busy === 'download' ? 'Menyiapkan JPG…' : 'Unduh Foto Ber-Watermark'
+    );
+    els.btnSave.textContent = '';
+    els.btnSave.append(
+      makeButtonIcon('save'),
+      state.busy === 'save' ? 'Menyimpan ke Riwayat…' : 'Simpan ke Riwayat Offline'
+    );
+  }
+
+  function makeButtonIcon(kind) {
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '18');
+    svg.setAttribute('height', '18');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    const paths = kind === 'download'
+      ? ['M12 3v12', 'm7 10 5 5 5-5', 'M5 21h14']
+      : ['M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z', 'M17 21v-8H7v8', 'M7 3v5h8'];
+    for (const d of paths) {
+      const p = document.createElementNS(NS, 'path');
+      p.setAttribute('d', d);
+      svg.append(p);
+    }
+    return svg;
+  }
+
+  function loadImageViaElement(file) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Gambar tidak bisa didekode')); };
+      img.src = url;
+    });
+  }
+
+  async function decodePhoto(file) {
+    if ('createImageBitmap' in window) {
+      try {
+        // Hormati orientasi EXIF dari kamera HP.
+        return await createImageBitmap(file, { imageOrientation: 'from-image' });
+      } catch (_) {
+        try {
+          return await createImageBitmap(file);
+        } catch (_err) {
+          // lanjut ke fallback elemen Image
+        }
+      }
+    }
+    return loadImageViaElement(file);
+  }
+
+  async function handleFile(file) {
+    if (!file) return;
+    if (!file.type || !file.type.startsWith('image/')) {
+      toast('File yang dipilih bukan gambar. Pilih JPG, PNG, atau WebP.', 'error');
+      return;
+    }
+
+    let image;
+    try {
+      image = await decodePhoto(file);
+    } catch (err) {
+      console.error('Gagal membaca foto:', err);
+      toast('Foto tidak bisa dibaca. Coba pilih foto lain (JPG/PNG/WebP).', 'error');
+      return;
+    }
+
+    const width = image.width || image.naturalWidth || 0;
+    const height = image.height || image.naturalHeight || 0;
+    if (!width || !height) {
+      toast('Ukuran foto tidak valid.', 'error');
+      return;
+    }
+
+    const prev = state.photo;
+    if (prev && prev.image && typeof prev.image.close === 'function') {
+      try { prev.image.close(); } catch (_) { /* abaikan */ }
+    }
+    state.photo = { image, width, height };
+
+    try {
+      await renderPreview();
+    } catch (err) {
+      console.error('Render pratinjau gagal:', err);
+      toast('Gagal menampilkan pratinjau foto.', 'error');
+    }
+    syncActionButtons();
+
+    if (!state.position) {
+      toast('Foto dimuat. GPS belum terkunci: watermark memakai status lokasi saat ini.', 'info');
+    }
+  }
+
+  // Catatan dikosongkan setelah foto final bila "Kunci Catatan" tidak aktif.
+  function clearNoteAfterFinal() {
+    if (els.noteLock.checked) return false;
+    if (!els.noteInput.value) return false;
+    els.noteInput.value = '';
+    saveNote();
+    queueRender();
+    return true;
+  }
+
+  async function handleDownload() {
+    if (state.busy) return;
+    if (!state.photo) {
+      toast('Ambil foto terlebih dahulu.', 'error');
+      return;
+    }
+    if (!state.position) {
+      toast('GPS belum terkunci. Tunggu badge "GPS Terkunci" lalu coba lagi.', 'error');
+      return;
+    }
+    state.busy = 'download';
+    syncActionButtons();
+    try {
+      const { blob } = await composeBlob();
+      const filename = buildFilename(new Date());
+      triggerDownload(blob, filename);
+      const cleared = clearNoteAfterFinal();
+      toast(cleared ? 'Foto diunduh. Catatan dikosongkan (tidak dikunci).' : 'Foto ber-watermark diunduh.', 'success');
+    } catch (err) {
+      console.error('Unduh gagal:', err);
+      toast(`Gagal membuat file JPG: ${err.message || 'kesalahan tidak diketahui'}.`, 'error');
+    } finally {
+      state.busy = null;
+      syncActionButtons();
+    }
+  }
+
+  async function handleSave() {
+    if (state.busy) return;
+    if (!state.photo) {
+      toast('Ambil foto terlebih dahulu.', 'error');
+      return;
+    }
+    if (!state.position) {
+      toast('GPS belum terkunci. Tunggu badge "GPS Terkunci" lalu coba lagi.', 'error');
+      return;
+    }
+    state.busy = 'save';
+    syncActionButtons();
+    try {
+      const { blob, width, height, info } = await composeBlob();
+      const record = {
+        id: makeId(),
+        createdAt: Date.now(),
+        blob,
+        width,
+        height,
+        lat: state.position.lat,
+        lng: state.position.lng,
+        accuracy: state.position.accuracy,
+        address: info.address,
+        note: info.note,
+        datetimeText: info.datetime,
+        usedMapTile: !!info.tile,
+        filename: buildFilename(new Date()),
+      };
+      await dbAdd(record);
+      await refreshHistory();
+      const cleared = clearNoteAfterFinal();
+      toast(cleared ? 'Foto tersimpan di riwayat offline. Catatan dikosongkan.' : 'Foto tersimpan di riwayat offline.', 'success');
+    } catch (err) {
+      console.error('Simpan ke riwayat gagal:', err);
+      const isQuota = err && (err.name === 'QuotaExceededError' || /quota/i.test(err.message || ''));
+      if (isQuota) {
+        toast('Penyimpanan perangkat penuh. Hapus beberapa foto di tab Riwayat lalu coba lagi.', 'error');
+      } else {
+        toast(`Gagal menyimpan ke riwayat: ${err.message || 'kesalahan tidak diketahui'}.`, 'error');
+      }
+    } finally {
+      state.busy = null;
+      syncActionButtons();
+    }
+  }
+
+  // =====================================================================
+  // 8. CATATAN, KONEKTIVITAS, TAB, EVENT
+  // =====================================================================
+  function loadNote() {
+    let note = '';
+    let locked = false;
+    try {
+      note = localStorage.getItem(LS_NOTE) || '';
+      locked = localStorage.getItem(LS_NOTE_LOCK) === '1';
+    } catch (_) { /* localStorage tidak tersedia */ }
+    els.noteInput.value = note;
+    els.noteLock.checked = locked;
+    updateNoteHint();
+  }
+
+  function saveNote() {
+    try {
+      if (els.noteInput.value) localStorage.setItem(LS_NOTE, els.noteInput.value);
+      else localStorage.removeItem(LS_NOTE);
+    } catch (_) { /* abaikan */ }
+  }
+
+  function saveNoteLock() {
+    try {
+      localStorage.setItem(LS_NOTE_LOCK, els.noteLock.checked ? '1' : '0');
+    } catch (_) { /* abaikan */ }
+  }
+
+  function updateNoteHint() {
+    els.noteHint.textContent = els.noteLock.checked
+      ? 'Terkunci: catatan tetap dipakai untuk foto berikutnya.'
+      : 'Tidak terkunci: catatan dikosongkan setelah foto diunduh atau disimpan.';
+  }
+
+  function handleOnline() {
+    state.online = true;
+    tile.failedKey = null;
+    clearTileRetry();
+    updateStatusUI();
+    updateLocationUI();
+    toast('Koneksi kembali online. Alamat dan peta akan dimuat ulang.', 'info');
+    if (state.position) {
+      geocodeCurrent(true).catch((err) => console.error('Geocoding error:', err));
+      ensureMapTile();
+    } else {
+      updateMapHint();
+    }
+    queueRender();
+  }
+
+  function handleOffline() {
+    state.online = false;
+    state.geocodeSeq++; // batalkan hasil geocoding yang masih dalam perjalanan
+    clearGeocodeRetry();
+    clearTileRetry();
+    if (state.position) {
+      state.address = OFFLINE_ADDRESS;
+      state.addressSource = 'offline';
+      state.lastGeocodedPos = null;
+    }
+    state.mapBitmap = null;
+    updateStatusUI();
+    updateLocationUI();
+    updateMapHint();
+    ensureMapTile(); // pakai tile dari cache bila ada; jika tidak, placeholder
+    queueRender();
+    toast('Koneksi terputus. Mode offline aktif: koordinat tetap direkam.', 'info');
+  }
+
+  function switchTab(name) {
+    const isKamera = name !== 'riwayat';
+    els.tabKamera.classList.toggle('is-active', isKamera);
+    els.tabRiwayat.classList.toggle('is-active', !isKamera);
+    els.tabKamera.setAttribute('aria-selected', String(isKamera));
+    els.tabRiwayat.setAttribute('aria-selected', String(!isKamera));
+    els.panelKamera.hidden = !isKamera;
+    els.panelRiwayat.hidden = isKamera;
+    if (!isKamera) refreshHistory();
+  }
+
+  function registerServiceWorker() {
+    if (!('serviceWorker' in navigator)) return;
+    if (!window.isSecureContext) return;
+    const register = () => {
+      navigator.serviceWorker.register('./sw.js').catch((err) => {
+        console.warn('Registrasi service worker gagal:', err);
+      });
+    };
+    if (document.readyState === 'complete') register();
+    else window.addEventListener('load', register, { once: true });
+  }
+
+  function bindEvents() {
+    els.tabKamera.addEventListener('click', () => switchTab('kamera'));
+    els.tabRiwayat.addEventListener('click', () => switchTab('riwayat'));
+
+    els.btnCamera.addEventListener('click', () => els.cameraInput.click());
+    els.btnGallery.addEventListener('click', () => els.galleryInput.click());
+
+    const onPick = (event) => {
+      const input = event.target;
+      const file = input.files && input.files[0];
+      input.value = ''; // izinkan memilih file yang sama lagi
+      if (file) handleFile(file);
+    };
+    els.cameraInput.addEventListener('change', onPick);
+    els.galleryInput.addEventListener('change', onPick);
+
+    els.btnRefreshGps.addEventListener('click', () => { refreshGps(); });
+
+    els.noteInput.addEventListener('input', () => {
+      saveNote();
+      queueRender();
+    });
+    els.noteLock.addEventListener('change', () => {
+      saveNoteLock();
+      updateNoteHint();
+    });
+
+    els.btnDownload.addEventListener('click', () => { handleDownload(); });
+    els.btnSave.addEventListener('click', () => { handleSave(); });
+    els.historyList.addEventListener('click', (event) => { handleHistoryClick(event); });
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+  }
+
+  // =====================================================================
+  // 9. INISIALISASI
+  // =====================================================================
+  function init() {
+    cacheElements();
+    state.online = navigator.onLine !== false;
+    loadNote();
+    bindEvents();
+
+    if (!window.isSecureContext) {
+      state.insecure = true;
+      els.secureWarn.hidden = false;
+      els.btnCamera.disabled = true;
+      els.btnCamera.title = 'Kamera membutuhkan HTTPS atau localhost';
+    }
+
+    renderPermWarn();
+    updateStatusUI();
+    updateLocationUI();
+    updateMapHint();
+    updateQueueUI();
+    syncActionButtons();
+
+    refreshHistory();
+    registerServiceWorker();
+    startGeolocation();
+  }
+
+  init();
+})();

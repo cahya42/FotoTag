@@ -1,0 +1,96 @@
+# GPS Map Camera
+
+PWA dokumentasi lapangan (survei proyek, kunjungan tim, audit lokasi). Aplikasi menempelkan watermark geotag ke foto langsung di perangkat memakai HTML5 Canvas: tanggal-jam WIB, koordinat GPS, akurasi, alamat hasil reverse geocoding, catatan proyek, dan mini-map statis. Dibuat dengan HTML, CSS, dan JavaScript murni tanpa framework, tanpa API key, dan siap dipakai offline.
+
+## Struktur file
+
+```
+FotoTag/
+├── index.html                  # Kerangka UI: header, tab Kamera/Riwayat, kartu, preview, riwayat
+├── css/
+│   └── style.css               # Tema gelap, mobile-first, max-width 480px
+├── js/
+│   └── app.js                  # GPS, reverse geocoding, canvas watermark, IndexedDB, unduh/simpan
+├── sw.js                       # Service Worker: precache app shell, cache tile OSM, fallback offline
+├── manifest.webmanifest        # Manifest PWA (nama, ikon, standalone, start_url)
+├── icons/
+│   ├── icon-192.png
+│   ├── icon-512.png
+│   ├── icon-maskable-512.png
+│   └── apple-touch-icon-180.png
+└── README.md
+```
+
+## Fitur
+
+- **Header** dengan badge status GPS: "Mencari GPS", "GPS Terkunci", "Mode Offline", "Izin GPS Gagal".
+- **Kartu Status Lokasi**: koordinat (6 desimal), akurasi (± meter), alamat singkat, tombol "Perbarui GPS".
+- **Kartu Catatan Proyek**: catatan tersimpan di `localStorage` + toggle "Kunci Catatan". Bila tidak dikunci, catatan dikosongkan otomatis setelah foto diunduh atau disimpan; bila dikunci, catatan dipakai lagi untuk foto berikutnya.
+- **Aksi kamera**: tombol besar "Ambil Foto Kamera" (`input type="file" capture="environment"`) dan "Pilih dari Galeri".
+- **Preview & watermark** di kanvas responsif. Output JPG kualitas `0.92`, sisi terpanjang maksimal `1600 px`, orientasi EXIF dihormati.
+- **Isi watermark** (kotak gelap semi-transparan, aksen biru di kiri, mini-map di kiri):
+  1. Hari, tanggal, jam WIB (`Asia/Jakarta`) — bold.
+  2. Koordinat & akurasi (`± meter`).
+  3. Alamat otomatis, maksimal 3 baris + elipsis.
+  4. Catatan proyek bila diisi, maksimal 2 baris.
+  5. Slot mini-map dari tile OpenStreetMap (zoom 16) dengan pin; saat offline atau tile gagal dimuat diganti placeholder "Peta offline".
+- **Tombol hasil**: "Unduh Foto Ber-Watermark" dan "Simpan ke Riwayat Offline".
+- **Tab Riwayat**: daftar foto tersimpan di IndexedDB, badge jumlah antrean, tombol "Unduh Ulang" dan "Hapus" per item. Tersedia juga info antrean di tab Kamera.
+- **Offline-first**: app shell di-precache Service Worker; tile peta disimpan di cache terpisah; reverse geocoding Nominatim tidak di-cache dan otomatis menampilkan "Mode Offline (Koordinat saja)" saat koneksi putus.
+
+## Menjalankan secara lokal
+
+Kamera dan GPS browser hanya aktif di **HTTPS** atau **localhost**. Jangan buka `index.html` lewat `file://` atau IP HTTP biasa.
+
+```bash
+# Opsi 1: Node
+npx serve .
+
+# Opsi 2: Python
+python -m http.server 8080
+```
+
+Lalu buka `http://localhost:8080` di desktop. Untuk menguji di HP, deploy ke hosting HTTPS (GitHub Pages, Netlify, Cloudflare Pages, Vercel) atau pakai tunnel HTTPS.
+
+### Deploy ke GitHub Pages
+
+1. Push repo ini ke GitHub (`main`).
+2. Buka **Settings → Pages**, pilih **Deploy from a branch**, branch `main`, folder `/ (root)`.
+3. Buka `https://<username>.github.io/FotoTag/`. Semua path memakai path relatif (`./`), jadi tetap berfungsi di subfolder.
+
+## Instal ke layar utama
+
+- **Android (Chrome/Edge)**: buka URL HTTPS → menu ⋮ → **Install app / Tambahkan ke layar utama**.
+- **iPhone (Safari)**: buka URL HTTPS → tombol Bagikan → **Tambah ke Layar Utama**.
+- **Desktop (Chrome/Edge)**: ikon install di bilah alamat.
+
+### Registrasi Service Worker
+
+Service Worker didaftarkan otomatis oleh `js/app.js` (`registerServiceWorker()`):
+
+```js
+navigator.serviceWorker.register('./sw.js');
+```
+
+Pendaftaran hanya berjalan di secure context (HTTPS/localhost). Saat pertama kali online, `sw.js` menyimpan app shell ke cache `gps-map-camera-shell-v1.0.0`. Setelah itu aplikasi bisa dibuka tanpa internet. Bila file app shell diubah, naikkan konstanta `VERSION` di `sw.js` agar cache lama dibersihkan.
+
+## Aturan teknis & penanganan kasus khusus
+
+| Kasus | Perilaku |
+| --- | --- |
+| Foto lebih besar dari 1600 px | Diperkecil proporsional ke sisi terpanjang 1600 px, info ukuran tampil di bawah preview. |
+| GPS belum terkunci | Tombol unduh/simpan menampilkan pesan "GPS belum terkunci…"; watermark memakai status lokasi saat itu. |
+| Izin lokasi ditolak | Badge "Izin GPS Gagal", panel peringatan berisi langkah perbaikan, tombol "Perbarui GPS" tetap bisa dipakai. |
+| Offline | Badge "Mode Offline", alamat menjadi "Mode Offline (Koordinat saja)", mini-map memakai tile cache atau placeholder. Saat online kembali, alamat & peta dimuat ulang otomatis. |
+| Nominatim error/timeout | Timeout 8 detik via `AbortController`; alamat menjadi "Alamat gagal dimuat… (Koordinat saja)" atau pesan timeout. Tidak ada API key palsu; endpoint publik tanpa kunci. |
+| Tile peta gagal | Timeout 6 detik, mini-map memakai placeholder, status di kartu preview: "Mini-map gagal dimuat". |
+| Penyimpanan penuh | Pesan "Penyimpanan perangkat penuh…" dan saran menghapus foto di tab Riwayat. |
+| HTTP (bukan HTTPS) | Peringatan tampil, tombol kamera dinonaktifkan; galeri & riwayat tetap bekerja. |
+| File bukan gambar | Pesan error jelas, foto sebelumnya tidak hilang. |
+
+## Sumber data publik
+
+- Reverse geocoding: `https://nominatim.openstreetmap.org/reverse` (OpenStreetMap Nominatim).
+- Tile mini-map: `https://tile.openstreetmap.org/{z}/{x}/{y}.png` dengan atribusi `© OpenStreetMap`.
+
+Keduanya layanan publik tanpa kunci. Untuk pemakaian berat/komersial, ikuti kebijakan penggunaan masing-masing layanan atau ganti dengan penyedia berbayar.
