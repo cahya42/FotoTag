@@ -12,7 +12,7 @@
  *
  * Naikkan VERSION setiap kali file app shell berubah agar cache diperbarui.
  */
-const VERSION = 'v1.0.0';
+const VERSION = 'v1.1.0';
 const SHELL_CACHE = `gps-map-camera-shell-${VERSION}`;
 const TILE_CACHE = 'gps-map-camera-tiles-v1';
 const MAX_TILES = 60;

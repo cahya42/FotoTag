@@ -5,7 +5,8 @@
  *   1. watchPosition merekam koordinat (HTTPS/localhost).
  *   2. Reverse geocoding Nominatim OSM (timeout 8 dtk, fallback offline).
  *   3. Foto dari kamera/galeri digambar ke Canvas (maks 1600 px) + watermark.
- *   4. Hasil dapat diunduh sebagai JPG 0.92 atau disimpan ke IndexedDB.
+ *   4. Hasil diunduh sebagai 2 file: JPG ber-watermark (0.92) dan foto asli tanpa
+ *      watermark. Keduanya juga disimpan ke IndexedDB untuk riwayat offline.
  *
  * Tidak ada API key. Semua layanan memakai endpoint publik tanpa kunci.
  */
@@ -32,6 +33,7 @@
   const REFRESH_OPTS = { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 };
   const FONT_STACK = '"Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
   const TOAST_MS = 3800;
+  const DOWNLOAD_GAP_MS = 350;         // jeda antar unduhan (ber-watermark lalu asli)
 
   // =====================================================================
   // 2. ELEMEN & STATE
@@ -54,7 +56,7 @@
     lastGeocodedAt: 0,
     lastGeocodedPos: null,
     // Foto & render
-    photo: null,               // { image, width, height }
+    photo: null,               // { image, width, height, file }
     renderQueued: false,
     busy: null,                // null | 'download' | 'save'
     // Mini-map
@@ -120,6 +122,25 @@
     for (const x of fmt.formatToParts(date)) p[x.type] = x.value;
     const hour = p.hour === '24' ? '00' : p.hour;
     return `gps-map-camera_${p.year}${p.month}${p.day}_${hour}${p.minute}${p.second}.jpg`;
+  }
+
+  function extForImageType(type) {
+    const t = String(type || '').toLowerCase();
+    if (t === 'image/png') return 'png';
+    if (t === 'image/webp') return 'webp';
+    if (t === 'image/gif') return 'gif';
+    return 'jpg';
+  }
+
+  function baseNameFrom(filename) {
+    const m = /^(.*)\.(jpe?g|png|webp|gif|bmp|heic|heif)$/i.exec(String(filename || ''));
+    if (m) return m[1];
+    return String(filename || 'gps-map-camera');
+  }
+
+  // Foto asli tanpa watermark memakai nama yang sama + akhiran "_asli".
+  function buildOriginalFilename(date, type) {
+    return `${baseNameFrom(buildFilename(date))}_asli.${extForImageType(type)}`;
   }
 
   function distanceMeters(a, b) {
@@ -324,6 +345,12 @@
         note.textContent = `Catatan: ${rec.note}`;
         body.append(note);
       }
+      if (rec.originalBlob instanceof Blob) {
+        const files = document.createElement('p');
+        files.className = 'history-files';
+        files.textContent = '2 file: ber-watermark + asli';
+        body.append(files);
+      }
 
       const actions = document.createElement('div');
       actions.className = 'history-actions';
@@ -361,13 +388,23 @@
         toast('File foto tidak ditemukan di riwayat.', 'error');
         return;
       }
-      triggerDownload(rec.blob, rec.filename || buildFilename(new Date(rec.createdAt || Date.now())));
-      toast('Foto diunduh ulang dari riwayat offline.', 'success');
+      const wmName = rec.filename || buildFilename(new Date(rec.createdAt || Date.now()));
+      const hasOriginal = rec.originalBlob instanceof Blob;
+      const origName = hasOriginal
+        ? (rec.originalFilename || buildOriginalFilename(new Date(rec.createdAt || Date.now()), rec.originalBlob.type))
+        : '';
+      triggerDownloadPair(rec.blob, wmName, hasOriginal ? rec.originalBlob : null, origName);
+      toast(
+        hasOriginal
+          ? '2 foto diunduh ulang: ber-watermark dan foto asli. Izinkan unduhan ganda bila browser meminta.'
+          : 'Foto ber-watermark diunduh ulang dari riwayat offline.',
+        'success'
+      );
       return;
     }
 
     if (btn.dataset.action === 'delete') {
-      const ok = window.confirm('Hapus foto ini dari riwayat offline? Foto yang sudah diunduh ke perangkat tidak terpengaruh.');
+      const ok = window.confirm('Hapus foto ini (ber-watermark dan asli) dari riwayat offline? File yang sudah diunduh ke perangkat tidak terpengaruh.');
       if (!ok) return;
       btn.disabled = true;
       try {
@@ -393,6 +430,15 @@
     a.remove();
     // Beri waktu browser memulai unduhan sebelum URL dilepas.
     setTimeout(() => URL.revokeObjectURL(url), 15000);
+  }
+
+  // Unduh 2 file: foto ber-watermark lalu foto asli tanpa watermark.
+  function triggerDownloadPair(watermarkedBlob, watermarkedName, originalBlob, originalName) {
+    triggerDownload(watermarkedBlob, watermarkedName);
+    if (!(originalBlob instanceof Blob)) return false;
+    // Jeda singkat agar browser tidak menolak unduhan kedua.
+    setTimeout(() => triggerDownload(originalBlob, originalName), DOWNLOAD_GAP_MS);
+    return true;
   }
 
   // =====================================================================
@@ -1247,7 +1293,7 @@
     els.btnDownload.textContent = '';
     els.btnDownload.append(
       makeButtonIcon('download'),
-      state.busy === 'download' ? 'Menyiapkan JPG…' : 'Unduh Foto Ber-Watermark'
+      state.busy === 'download' ? 'Menyiapkan 2 foto…' : 'Unduh 2 Foto (Geotag + Asli)'
     );
     els.btnSave.textContent = '';
     els.btnSave.append(
@@ -1332,7 +1378,7 @@
     if (prev && prev.image && typeof prev.image.close === 'function') {
       try { prev.image.close(); } catch (_) { /* abaikan */ }
     }
-    state.photo = { image, width, height };
+    state.photo = { image, width, height, file };
 
     try {
       await renderPreview();
@@ -1370,11 +1416,17 @@
     state.busy = 'download';
     syncActionButtons();
     try {
+      const now = new Date();
       const { blob } = await composeBlob();
-      const filename = buildFilename(new Date());
-      triggerDownload(blob, filename);
+      const filename = buildFilename(now);
+      const original = state.photo.file instanceof Blob ? state.photo.file : null;
+      const originalFilename = original ? buildOriginalFilename(now, original.type) : '';
+      const withOriginal = triggerDownloadPair(blob, filename, original, originalFilename);
       const cleared = clearNoteAfterFinal();
-      toast(cleared ? 'Foto diunduh. Catatan dikosongkan (tidak dikunci).' : 'Foto ber-watermark diunduh.', 'success');
+      const baseMsg = withOriginal
+        ? '2 foto diunduh: ber-watermark dan foto asli. Izinkan unduhan ganda bila browser meminta.'
+        : 'Foto ber-watermark diunduh.';
+      toast(cleared ? `${baseMsg} Catatan dikosongkan (tidak dikunci).` : baseMsg, 'success');
     } catch (err) {
       console.error('Unduh gagal:', err);
       toast(`Gagal membuat file JPG: ${err.message || 'kesalahan tidak diketahui'}.`, 'error');
@@ -1397,11 +1449,15 @@
     state.busy = 'save';
     syncActionButtons();
     try {
+      const now = new Date();
       const { blob, width, height, info } = await composeBlob();
+      const original = state.photo.file instanceof Blob ? state.photo.file : null;
       const record = {
         id: makeId(),
         createdAt: Date.now(),
         blob,
+        originalBlob: original,
+        originalFilename: original ? buildOriginalFilename(now, original.type) : null,
         width,
         height,
         lat: state.position.lat,
@@ -1411,12 +1467,17 @@
         note: info.note,
         datetimeText: info.datetime,
         usedMapTile: !!info.tile,
-        filename: buildFilename(new Date()),
+        filename: buildFilename(now),
       };
       await dbAdd(record);
       await refreshHistory();
       const cleared = clearNoteAfterFinal();
-      toast(cleared ? 'Foto tersimpan di riwayat offline. Catatan dikosongkan.' : 'Foto tersimpan di riwayat offline.', 'success');
+      toast(
+        cleared
+          ? 'Foto geotag + asli tersimpan di riwayat offline. Catatan dikosongkan.'
+          : 'Foto geotag + asli tersimpan di riwayat offline.',
+        'success'
+      );
     } catch (err) {
       console.error('Simpan ke riwayat gagal:', err);
       const isQuota = err && (err.name === 'QuotaExceededError' || /quota/i.test(err.message || ''));

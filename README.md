@@ -10,7 +10,7 @@ FotoTag/
 ├── css/
 │   └── style.css               # Tema gelap, mobile-first, max-width 480px
 ├── js/
-│   └── app.js                  # GPS, reverse geocoding, canvas watermark, IndexedDB, unduh/simpan
+│   └── app.js                  # GPS, reverse geocoding, canvas watermark, IndexedDB, unduh 2 file/simpan
 ├── sw.js                       # Service Worker: precache app shell, cache tile OSM, fallback offline
 ├── manifest.webmanifest        # Manifest PWA (nama, ikon, standalone, start_url)
 ├── icons/
@@ -34,8 +34,12 @@ FotoTag/
   3. Alamat otomatis, maksimal 3 baris + elipsis.
   4. Catatan proyek bila diisi, maksimal 2 baris.
   5. Slot mini-map dari tile OpenStreetMap (zoom 16) dengan pin; saat offline atau tile gagal dimuat diganti placeholder "Peta offline".
-- **Tombol hasil**: "Unduh Foto Ber-Watermark" dan "Simpan ke Riwayat Offline".
-- **Tab Riwayat**: daftar foto tersimpan di IndexedDB, badge jumlah antrean, tombol "Unduh Ulang" dan "Hapus" per item. Tersedia juga info antrean di tab Kamera.
+- **Hasil 2 file**: tombol "Unduh 2 Foto (Geotag + Asli)" mengunduh dua file sekaligus:
+  1. `gps-map-camera_YYYYMMDD_HHMMSS.jpg` — foto ber-watermark geotag (JPG kualitas 0.92, sisi terpanjang maksimal 1600 px).
+  2. `gps-map-camera_YYYYMMDD_HHMMSS_asli.jpg` — foto asli tanpa watermark, memakai file asli dari kamera/galeri (ekstensi mengikuti jenis file: `.jpg`, `.png`, `.webp`, atau `.gif`).
+  Bila browser meminta izin unduhan ganda, pilih Izinkan.
+- **Tombol simpan**: "Simpan ke Riwayat Offline" menyimpan kedua file (ber-watermark dan asli) ke IndexedDB.
+- **Tab Riwayat**: daftar foto tersimpan di IndexedDB, badge jumlah antrean, tombol "Unduh Ulang" (mengunduh lagi kedua file) dan "Hapus" per item. Tersedia juga info antrean di tab Kamera.
 - **Offline-first**: app shell di-precache Service Worker; tile peta disimpan di cache terpisah; reverse geocoding Nominatim tidak di-cache dan otomatis menampilkan "Mode Offline (Koordinat saja)" saat koneksi putus.
 
 ## Menjalankan secara lokal
@@ -72,7 +76,7 @@ Service Worker didaftarkan otomatis oleh `js/app.js` (`registerServiceWorker()`)
 navigator.serviceWorker.register('./sw.js');
 ```
 
-Pendaftaran hanya berjalan di secure context (HTTPS/localhost). Saat pertama kali online, `sw.js` menyimpan app shell ke cache `gps-map-camera-shell-v1.0.0`. Setelah itu aplikasi bisa dibuka tanpa internet. Bila file app shell diubah, naikkan konstanta `VERSION` di `sw.js` agar cache lama dibersihkan.
+Pendaftaran hanya berjalan di secure context (HTTPS/localhost). Saat pertama kali online, `sw.js` menyimpan app shell ke cache `gps-map-camera-shell-v1.1.0`. Setelah itu aplikasi bisa dibuka tanpa internet. Bila file app shell diubah, naikkan konstanta `VERSION` di `sw.js` agar cache lama dibersihkan.
 
 ## Aturan teknis & penanganan kasus khusus
 
@@ -84,7 +88,8 @@ Pendaftaran hanya berjalan di secure context (HTTPS/localhost). Saat pertama kal
 | Offline | Badge "Mode Offline", alamat menjadi "Mode Offline (Koordinat saja)", mini-map memakai tile cache atau placeholder. Saat online kembali, alamat & peta dimuat ulang otomatis. |
 | Nominatim error/timeout | Timeout 8 detik via `AbortController`; alamat menjadi "Alamat gagal dimuat… (Koordinat saja)" atau pesan timeout. Tidak ada API key palsu; endpoint publik tanpa kunci. |
 | Tile peta gagal | Timeout 6 detik, mini-map memakai placeholder, status di kartu preview: "Mini-map gagal dimuat". |
-| Penyimpanan penuh | Pesan "Penyimpanan perangkat penuh…" dan saran menghapus foto di tab Riwayat. |
+| Penyimpanan penuh | Pesan "Penyimpanan perangkat penuh…" dan saran menghapus foto di tab Riwayat. Riwayat menyimpan 2 file per foto (ber-watermark + asli), jadi ruang yang dipakai lebih besar. |
+| Unduhan ganda diblokir browser | Foto ber-watermark tetap terunduh lebih dulu; izinkan unduhan ganda lalu tekan "Unduh Ulang" di tab Riwayat, atau ulangi unduhan. |
 | HTTP (bukan HTTPS) | Peringatan tampil, tombol kamera dinonaktifkan; galeri & riwayat tetap bekerja. |
 | File bukan gambar | Pesan error jelas, foto sebelumnya tidak hilang. |
 
