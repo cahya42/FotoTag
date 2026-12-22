@@ -35,6 +35,7 @@
         <button type="button" class="tab" id="tabRiwayat" role="tab" aria-selected="false" aria-controls="panelRiwayat">
           Riwayat <span id="queueBadge" class="count-badge" hidden>0</span>
         </button>
+        <button type="button" class="tab" id="tabAtur" role="tab" aria-selected="false" aria-controls="panelAtur">Atur</button>
       </nav>
     </div>
 
@@ -170,6 +171,71 @@
         </div>
 
         <ul id="historyList" class="history-list" hidden></ul>
+      </section>
+
+      <!-- ================= TAB ATUR (PENGATURAN WATERMARK) ================= -->
+      <section id="panelAtur" class="panel" role="tabpanel" aria-labelledby="tabAtur" hidden>
+        <div class="history-head">
+          <div>
+            <h2>Pengaturan Watermark</h2>
+            <p class="hint">Foto yang diambil, pratinjau, dan file yang diunduh langsung memakai pengaturan ini.</p>
+          </div>
+        </div>
+
+        <article class="card" aria-labelledby="wmLogoTitle">
+          <div class="card-head">
+            <h2 id="wmLogoTitle">Logo</h2>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="swLogo">
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+            <span>Pakai Logo di Watermark</span>
+          </label>
+          <div class="logo-row">
+            <div id="logoPreview" class="logo-preview" hidden><img id="logoThumb" alt="Pratinjau logo"></div>
+            <div class="logo-actions">
+              <button type="button" id="btnLogoPick" class="btn btn--ghost btn--sm">Pilih Logo…</button>
+              <button type="button" id="btnLogoRemove" class="btn btn--danger btn--sm" hidden>Hapus Logo</button>
+            </div>
+          </div>
+          <input type="file" id="logoInput" accept="image/*" hidden>
+          <p id="logoHint" class="hint">Belum ada logo. Pilih file JPG/PNG; logo disimpan di perangkat ini.</p>
+        </article>
+
+        <article class="card" aria-labelledby="wmProjectTitle">
+          <div class="card-head">
+            <h2 id="wmProjectTitle">Nama Pekerjaan</h2>
+          </div>
+          <label class="sr-only" for="projectInput">Nama pekerjaan</label>
+          <input type="text" id="projectInput" class="text-input" maxlength="80" placeholder="Contoh: Survei Jalan Desa Sukamaju" autocomplete="off">
+          <p class="hint">Tampil sebagai baris pertama watermark bila diisi.</p>
+        </article>
+
+        <article class="card" aria-labelledby="wmGeoTitle">
+          <div class="card-head">
+            <h2 id="wmGeoTitle">Geotag &amp; Peta</h2>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="swGeotag">
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+            <span>Pakai Geotag (koordinat &amp; alamat)</span>
+          </label>
+          <label class="switch">
+            <input type="checkbox" id="swMap">
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+            <span>Pakai Peta Mini</span>
+          </label>
+          <div class="field-row">
+            <label for="selMapPos" class="field-label">Posisi peta</label>
+            <select id="selMapPos" class="select">
+              <option value="left">Kiri</option>
+              <option value="right">Kanan</option>
+            </select>
+          </div>
+          <p id="geoHint" class="hint"></p>
+        </article>
+
+        <p class="hint">Lihat hasilnya di tab <strong>Kamera</strong>: pratinjau dan file yang diunduh langsung memakai pengaturan ini. Foto lama di riwayat tidak berubah.</p>
       </section>
     </main>
 

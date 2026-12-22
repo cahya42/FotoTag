@@ -54,7 +54,7 @@ h1, h2, p, dl, dd, dt, ul {
   margin: 0;
 }
 
-button, input, textarea {
+button, input, textarea, select {
   font-family: inherit;
 }
 
@@ -200,7 +200,7 @@ button, input, textarea {
 
 .tabs {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, 1fr);
   gap: 6px;
   padding: 0 16px 10px;
 }
@@ -441,6 +441,114 @@ textarea:focus {
 .switch input:focus-visible + .switch-track {
   outline: 2px solid #8cc8ff;
   outline-offset: 2px;
+}
+
+.switch input:disabled + .switch-track {
+  opacity: 0.4;
+}
+
+.switch input:disabled ~ span {
+  color: var(--muted);
+}
+
+.card .switch {
+  display: flex;
+}
+
+.card .switch + .switch {
+  margin-top: 2px;
+}
+
+/* ---------- Pengaturan watermark (tab Atur) ---------- */
+.card > .hint {
+  margin-top: 8px;
+}
+
+.text-input {
+  display: block;
+  width: 100%;
+  min-height: 46px;
+  padding: 11px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: #0b1424;
+  color: var(--text);
+  font-size: 15px;
+  line-height: 1.45;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.text-input::placeholder {
+  color: #667c99;
+}
+
+.text-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(47, 155, 255, 0.2);
+}
+
+.field-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.field-label {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #d7e4f5;
+}
+
+.select {
+  min-height: 44px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: #0b1424;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.select:disabled {
+  opacity: 0.42;
+}
+
+.logo-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.logo-preview {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 64px;
+  height: 64px;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: #ffffff;
+  overflow: hidden;
+}
+
+.logo-preview img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+.logo-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 /* ---------- Tombol ---------- */

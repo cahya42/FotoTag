@@ -1,12 +1,12 @@
 # GPS Map Camera
 
-PWA dokumentasi lapangan (survei proyek, kunjungan tim, audit lokasi). Aplikasi menempelkan watermark geotag ke foto langsung di perangkat memakai HTML5 Canvas: tanggal-jam WIB, koordinat GPS, akurasi, alamat hasil reverse geocoding, catatan proyek, dan mini-map statis. Dibuat dengan HTML, CSS, dan JavaScript murni tanpa framework, tanpa API key, dan siap dipakai offline.
+PWA dokumentasi lapangan (survei proyek, kunjungan tim, audit lokasi). Aplikasi menempelkan watermark geotag ke foto langsung di perangkat memakai HTML5 Canvas: tanggal-jam WIB, koordinat GPS, akurasi, alamat hasil reverse geocoding, catatan proyek, nama pekerjaan, logo pengguna, dan mini-map statis. Isi dan tata letak watermark diatur di tab **Atur**. Dibuat dengan HTML, CSS, dan JavaScript murni tanpa framework, tanpa API key, dan siap dipakai offline.
 
 ## Struktur file
 
 ```
 FotoTag/
-├── index.html                  # Kerangka UI: header, tab Kamera/Riwayat, kartu, preview, riwayat
+├── index.html                  # Kerangka UI: header, tab Kamera/Riwayat/Atur, kartu, preview, riwayat
 ├── css/
 │   └── style.css               # Tema gelap, mobile-first, max-width 480px
 ├── js/
@@ -28,12 +28,19 @@ FotoTag/
 - **Kartu Catatan Proyek**: catatan tersimpan di `localStorage` + toggle "Kunci Catatan". Bila tidak dikunci, catatan dikosongkan otomatis setelah foto diunduh atau disimpan; bila dikunci, catatan dipakai lagi untuk foto berikutnya.
 - **Aksi kamera**: tombol besar "Ambil Foto Kamera" (`input type="file" capture="environment"`) dan "Pilih dari Galeri".
 - **Preview & watermark** di kanvas responsif. Output JPG kualitas `0.92`, sisi terpanjang maksimal `1600 px`, orientasi EXIF dihormati.
-- **Isi watermark** (kotak gelap semi-transparan, aksen biru di kiri, mini-map di kiri):
-  1. Hari, tanggal, jam WIB (`Asia/Jakarta`) — bold.
-  2. Koordinat & akurasi (`± meter`).
-  3. Alamat otomatis, maksimal 3 baris + elipsis.
-  4. Catatan proyek bila diisi, maksimal 2 baris.
-  5. Slot mini-map dari tile OpenStreetMap (zoom 16) dengan pin; saat offline atau tile gagal dimuat diganti placeholder "Peta offline".
+- **Pengaturan watermark (tab Atur)** — tersimpan di `localStorage` (`gpsmapcamera.watermark`) dan langsung dipakai untuk pratinjau, foto baru dari kamera/galeri, dan file yang diunduh:
+  - **Logo sendiri**: sakelar "Pakai Logo di Watermark", tombol "Pilih Logo…"/"Ganti Logo…"/"Hapus Logo". Logo JPG/PNG diperkecil ke sisi terpanjang maks 320 px dan disimpan di perangkat; tampil di kotak putih transparan pada sisi kiri kotak watermark.
+  - **Nama pekerjaan**: teks bebas (maks 80 karakter), tampil sebagai baris pertama watermark bila diisi.
+  - **Geotag**: sakelar "Pakai Geotag (koordinat & alamat)". Bila mati, baris koordinat dan alamat tidak tampil.
+  - **Peta mini**: sakelar "Pakai Peta Mini" dan pilihan "Posisi peta" (Kiri/Kanan). Terpisah dari geotag; bila peta mati, kolom teks memakai lebar penuh.
+- **Isi watermark** (kotak gelap semi-transparan, aksen biru di kiri):
+  1. Nama pekerjaan (opsional, bold) — dari tab Atur.
+  2. Hari, tanggal, jam WIB (`Asia/Jakarta`) — bold.
+  3. Koordinat & akurasi (`± meter`) — bila geotag aktif.
+  4. Alamat otomatis, maksimal 3 baris + elipsis — bila geotag aktif.
+  5. Catatan proyek bila diisi, maksimal 2 baris.
+  6. Logo pengguna (opsional) di sisi kiri kotak watermark.
+  7. Mini-map dari tile OpenStreetMap (zoom 16) dengan pin di kiri atau kanan; saat offline atau tile gagal dimuat diganti placeholder "Peta offline".
 - **Hasil 2 file**: tombol "Unduh 2 Foto (Geotag + Asli)" mengunduh dua file sekaligus:
   1. `gps-map-camera_YYYYMMDD_HHMMSS.jpg` — foto ber-watermark geotag (JPG kualitas 0.92, sisi terpanjang maksimal 1600 px).
   2. `gps-map-camera_YYYYMMDD_HHMMSS_asli.jpg` — foto asli tanpa watermark, memakai file asli dari kamera/galeri (ekstensi mengikuti jenis file: `.jpg`, `.png`, `.webp`, atau `.gif`).
@@ -79,7 +86,7 @@ Service Worker didaftarkan otomatis oleh `js/app.js` (`registerServiceWorker()`)
 navigator.serviceWorker.register('./sw.js');
 ```
 
-Pendaftaran hanya berjalan di secure context (HTTPS/localhost). Saat pertama kali online, `sw.js` menyimpan app shell ke cache `gps-map-camera-shell-v1.3.0`. Setelah itu aplikasi bisa dibuka tanpa internet. Bila file app shell diubah, naikkan konstanta `VERSION` di `sw.js` agar cache lama dibersihkan.
+Pendaftaran hanya berjalan di secure context (HTTPS/localhost). Saat pertama kali online, `sw.js` menyimpan app shell ke cache `gps-map-camera-shell-v1.4.0`. Setelah itu aplikasi bisa dibuka tanpa internet. Bila file app shell diubah, naikkan konstanta `VERSION` di `sw.js` agar cache lama dibersihkan.
 
 ## Aturan teknis & penanganan kasus khusus
 

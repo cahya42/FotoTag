@@ -7,6 +7,8 @@
  *   3. Foto dari kamera/galeri digambar ke Canvas (maks 1600 px) + watermark.
  *   4. Hasil diunduh sebagai 2 file: JPG ber-watermark (0.92) dan foto asli tanpa
  *      watermark. Keduanya juga disimpan ke IndexedDB untuk riwayat offline.
+ *   5. Isi & tata letak watermark (logo, nama pekerjaan, geotag, peta + posisinya)
+ *      diatur di tab Atur dan disimpan di localStorage.
  *
  * Tidak ada API key. Semua layanan memakai endpoint publik tanpa kunci.
  */
@@ -23,6 +25,7 @@
   const STORE = 'photos';
   const LS_NOTE = 'gpsmapcamera.note';
   const LS_NOTE_LOCK = 'gpsmapcamera.noteLocked';
+  const LS_SETTINGS = 'gpsmapcamera.watermark';
   const TZ = 'Asia/Jakarta';           // WIB (UTC+7, tanpa DST)
   const OFFLINE_ADDRESS = 'Mode Offline (Koordinat saja)';
   const REVERSE_TIMEOUT_MS = 8000;
@@ -33,6 +36,7 @@
   const REFRESH_OPTS = { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 };
   const FONT_STACK = '"Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
   const TOAST_MS = 3800;
+  const LOGO_MAX_SIDE = 320;       // sisi terpanjang logo yang disimpan (px)
 
   // =====================================================================
   // 2. ELEMEN & STATE
@@ -60,6 +64,8 @@
     busy: null,                // null | 'download' | 'save'
     // Mini-map
     mapBitmap: null,           // { key, bitmap }
+    // Logo pengguna untuk watermark
+    logoImage: null,           // HTMLImageElement
     // Riwayat
     history: [],
   };
@@ -186,6 +192,8 @@
       'mapStatus', 'previewEmpty', 'previewWrap', 'previewCanvas', 'previewMeta', 'btnDownload',
       'btnDownloadWm', 'btnDownloadOriginal', 'btnSave', 'queueInfo', 'historySummary', 'historyEmpty',
       'historyList', 'toast',
+      'tabAtur', 'panelAtur', 'swLogo', 'btnLogoPick', 'btnLogoRemove', 'logoInput', 'logoPreview',
+      'logoThumb', 'logoHint', 'projectInput', 'swGeotag', 'swMap', 'selMapPos', 'geoHint',
     ];
     for (const id of ids) els[id] = document.getElementById(id);
   }
@@ -588,6 +596,170 @@
     else if (result.status === 'saved') toast(pickerMsg, 'success');
     else if (result.status === 'aborted') toast('Unduhan dibatalkan. Tidak ada file yang disimpan.', 'info');
     else toast(`Gagal menyimpan file: ${errText(result.error)}.`, 'error');
+  }
+
+  // =====================================================================
+  // 4b. PENGATURAN WATERMARK (logo, nama pekerjaan, geotag, peta)
+  // =====================================================================
+  const settings = {
+    logoDataUrl: '',           // data URL logo (sudah diperkecil) atau ''
+    useLogo: false,            // tampilkan logo di watermark
+    projectName: '',           // nama pekerjaan (baris pertama watermark)
+    useGeotag: true,           // tampilkan koordinat & alamat
+    useMap: true,              // tampilkan peta mini
+    mapPosition: 'left',       // 'left' | 'right'
+  };
+
+  function loadSettings() {
+    let saved = {};
+    try {
+      saved = JSON.parse(localStorage.getItem(LS_SETTINGS) || '{}') || {};
+    } catch (_) {
+      saved = {};
+    }
+    settings.logoDataUrl =
+      typeof saved.logoDataUrl === 'string' && saved.logoDataUrl.startsWith('data:image/')
+        ? saved.logoDataUrl
+        : '';
+    settings.useLogo = saved.useLogo !== false && !!settings.logoDataUrl;
+    settings.projectName = typeof saved.projectName === 'string' ? saved.projectName.slice(0, 80) : '';
+    settings.useGeotag = saved.useGeotag !== false;
+    settings.useMap = saved.useMap !== false;
+    settings.mapPosition = saved.mapPosition === 'right' ? 'right' : 'left';
+  }
+
+  function saveSettings() {
+    try {
+      localStorage.setItem(LS_SETTINGS, JSON.stringify(settings));
+    } catch (_) { /* localStorage penuh atau tidak tersedia */ }
+  }
+
+  function applySettingsUI() {
+    const hasLogo = !!settings.logoDataUrl;
+    els.swLogo.checked = settings.useLogo && hasLogo;
+    els.swGeotag.checked = settings.useGeotag;
+    els.swMap.checked = settings.useMap;
+    els.projectInput.value = settings.projectName;
+    els.selMapPos.value = settings.mapPosition;
+    els.selMapPos.disabled = !settings.useMap;
+    els.logoPreview.hidden = !hasLogo;
+    if (hasLogo) els.logoThumb.src = settings.logoDataUrl;
+    else els.logoThumb.removeAttribute('src');
+    els.btnLogoRemove.hidden = !hasLogo;
+    els.btnLogoPick.textContent = hasLogo ? 'Ganti Logo…' : 'Pilih Logo…';
+    if (hasLogo) {
+      els.logoHint.textContent = settings.useLogo
+        ? 'Logo tampil di watermark (sebelah kiri kotak).'
+        : 'Logo tersimpan, tetapi tidak dipakai. Nyalakan sakelar "Pakai Logo" untuk memakainya.';
+    } else {
+      els.logoHint.textContent = 'Belum ada logo. Pilih file JPG/PNG; logo disimpan di perangkat ini.';
+    }
+    if (!settings.useGeotag && !settings.useMap) {
+      els.geoHint.textContent = 'Tanpa geotag dan tanpa peta: watermark hanya berisi nama pekerjaan, tanggal-jam WIB, dan catatan.';
+    } else if (!settings.useGeotag) {
+      els.geoHint.textContent = 'Tanpa geotag: koordinat dan alamat tidak tampil. Peta mini tetap tampil.';
+    } else if (!settings.useMap) {
+      els.geoHint.textContent = 'Tanpa peta mini: koordinat dan alamat tetap tampil.';
+    } else {
+      els.geoHint.textContent = 'Peta mini tampil di kiri atau kanan kotak watermark sesuai pilihan "Posisi peta".';
+    }
+  }
+
+  function loadImageSrc(src) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('Gambar tidak bisa dibaca'));
+      img.src = src;
+    });
+  }
+
+  async function handleLogoFile(file) {
+    if (!file) return;
+    if (!file.type || !file.type.startsWith('image/')) {
+      toast('File logo harus gambar (JPG/PNG).', 'error');
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    let img;
+    try {
+      img = await loadImageSrc(url);
+    } catch (err) {
+      URL.revokeObjectURL(url);
+      console.error('Logo tidak bisa dibaca:', err);
+      toast('Logo tidak bisa dibaca. Coba file JPG/PNG lain.', 'error');
+      return;
+    }
+    const iw = img.naturalWidth || img.width || 0;
+    const ih = img.naturalHeight || img.height || 0;
+    if (!iw || !ih) {
+      URL.revokeObjectURL(url);
+      toast('Ukuran logo tidak valid.', 'error');
+      return;
+    }
+    // Perkecil logo agar muat disimpan di localStorage (sisi terpanjang maks 320 px).
+    const scale = Math.min(1, LOGO_MAX_SIDE / Math.max(iw, ih));
+    const cw = Math.max(1, Math.round(iw * scale));
+    const ch = Math.max(1, Math.round(ih * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = cw;
+    canvas.height = ch;
+    const ctx = canvas.getContext('2d');
+    URL.revokeObjectURL(url);
+    if (!ctx) {
+      toast('Canvas 2D tidak tersedia untuk mengolah logo.', 'error');
+      return;
+    }
+    ctx.drawImage(img, 0, 0, cw, ch);
+    let dataUrl = canvas.toDataURL('image/png');
+    if (dataUrl.length > 1400000) dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+    if (dataUrl.length > 1400000) {
+      toast('Logo terlalu besar. Pakai gambar logo yang lebih sederhana.', 'error');
+      return;
+    }
+    settings.logoDataUrl = dataUrl;
+    settings.useLogo = true;
+    state.logoImage = null;
+    try {
+      state.logoImage = await loadImageSrc(dataUrl);
+    } catch (_) {
+      state.logoImage = null;
+    }
+    saveSettings();
+    applySettingsUI();
+    queueRender();
+    toast('Logo terpasang. Watermark memakai logo ini.', 'success');
+  }
+
+  function removeLogo() {
+    settings.logoDataUrl = '';
+    settings.useLogo = false;
+    state.logoImage = null;
+    saveSettings();
+    applySettingsUI();
+    queueRender();
+    toast('Logo dihapus dari watermark.', 'success');
+  }
+
+  function restoreLogo() {
+    if (!settings.logoDataUrl) return;
+    loadImageSrc(settings.logoDataUrl)
+      .then((img) => {
+        state.logoImage = img;
+        queueRender();
+      })
+      .catch(() => {
+        settings.logoDataUrl = '';
+        settings.useLogo = false;
+        saveSettings();
+        applySettingsUI();
+      });
+  }
+
+  function settingsChanged(render = true) {
+    saveSettings();
+    applySettingsUI();
+    if (render) queueRender();
   }
 
   // =====================================================================
@@ -1231,8 +1403,35 @@
   }
 
   /**
+   * Gambar logo pengguna di kotak putih transparan (logo gelap tetap terbaca).
+   */
+  function drawLogo(ctx, x, y, size, img, radius, s) {
+    ctx.save();
+    roundRectPath(ctx, x, y, size, size, radius);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+    ctx.fill();
+    ctx.clip();
+    const iw = img.naturalWidth || img.width || 1;
+    const ih = img.naturalHeight || img.height || 1;
+    const padL = size * 0.09;
+    const avail = size - padL * 2;
+    const k = Math.min(avail / iw, avail / ih);
+    const dw = iw * k;
+    const dh = ih * k;
+    ctx.drawImage(img, x + (size - dw) / 2, y + (size - dh) / 2, dw, dh);
+    ctx.restore();
+
+    ctx.save();
+    roundRectPath(ctx, x, y, size, size, radius);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+    ctx.lineWidth = Math.max(1, 2 * s);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  /**
    * Gambar watermark di bagian bawah kanvas W x H.
-   * info = { datetime, coords, address, note, tile }
+   * info = { datetime, coords, address, note, tile, project, useGeotag, useMap, mapPosition, logo }
    */
   function drawWatermark(ctx, W, H, info) {
     const s = W / 1600; // skala relatif terhadap kanvas 1600 px
@@ -1241,6 +1440,11 @@
     const innerPad = Math.max(8, Math.round(22 * s));
     const gap = Math.max(8, Math.round(22 * s));
     const radius = Math.max(4, Math.round(12 * s));
+
+    const useGeo = info.useGeotag !== false;
+    const useMap = info.useMap !== false;
+    const useLogo = !!info.logo;
+    const mapRight = info.mapPosition === 'right';
 
     const f1 = Math.max(12, Math.round(50 * s));
     const f2 = Math.max(11, Math.round(38 * s));
@@ -1254,34 +1458,67 @@
 
     const boxX = pad;
     const boxW = W - pad * 2;
-    const mapSize = Math.round(Math.max(44, Math.min(W * 0.2, 320 * s, H * 0.26)));
-    const textColW = Math.max(40, boxW - barW - innerPad * 2 - gap - mapSize);
+    const square = Math.round(Math.max(44, Math.min(W * 0.2, 320 * s, H * 0.26)));
+
+    // Item di kiri dan kanan kolom teks: logo (selalu kiri) dan peta mini.
+    const leftItems = [];
+    const rightItems = [];
+    if (useLogo) leftItems.push('logo');
+    if (useMap) (mapRight ? rightItems : leftItems).push('map');
+    const itemCount = leftItems.length + rightItems.length;
+    const textColW = Math.max(40, boxW - barW - innerPad * 2 - itemCount * (square + gap));
 
     ctx.save();
     ctx.textBaseline = 'top';
     ctx.textAlign = 'left';
 
-    // Siapkan semua baris teks lebih dulu untuk menghitung tinggi kotak.
-    ctx.font = `700 ${f1}px ${FONT_STACK}`;
-    const titleLine = ellipsizeToWidth(ctx, info.datetime, textColW);
-
-    ctx.font = `600 ${f2}px ${FONT_STACK}`;
-    const coordLine = ellipsizeToWidth(ctx, info.coords, textColW);
-
-    ctx.font = `500 ${f3}px ${FONT_STACK}`;
-    const addr = wrapText(ctx, info.address, textColW, 3);
-
-    let note = { lines: [] };
-    if (info.note) {
-      ctx.font = `600 ${f4}px ${FONT_STACK}`;
-      note = wrapText(ctx, `Catatan: ${info.note}`, textColW, 2);
+    // Siapkan semua blok teks lebih dulu untuk menghitung tinggi kotak.
+    const blocks = [];
+    const project = String(info.project || '').trim();
+    if (project) {
+      ctx.font = `700 ${f1}px ${FONT_STACK}`;
+      const p = wrapText(ctx, project, textColW, 2);
+      if (p.lines.length) {
+        blocks.push({ lines: p.lines, lh: lh1, color: '#ffffff', font: `700 ${f1}px ${FONT_STACK}` });
+      }
     }
 
-    const addrH = addr.lines.length * lh3;
-    const noteH = note.lines.length ? blockGap + note.lines.length * lh4 : 0;
-    const textH = lh1 + blockGap + lh2 + blockGap + addrH + noteH;
+    // Baris hari, tanggal, jam WIB. Bila ada nama pekerjaan, ukuran huruf lebih kecil.
+    const dateFont = project ? `700 ${f2}px ${FONT_STACK}` : `700 ${f1}px ${FONT_STACK}`;
+    const dateLh = project ? lh2 : lh1;
+    ctx.font = dateFont;
+    blocks.push({
+      lines: [ellipsizeToWidth(ctx, info.datetime, textColW)],
+      lh: dateLh,
+      color: project ? '#cfe6ff' : '#ffffff',
+      font: dateFont,
+    });
 
-    const boxH = Math.max(textH, mapSize) + innerPad * 2;
+    if (useGeo) {
+      ctx.font = `600 ${f2}px ${FONT_STACK}`;
+      blocks.push({
+        lines: [ellipsizeToWidth(ctx, info.coords, textColW)],
+        lh: lh2,
+        color: '#a9d6ff',
+        font: `600 ${f2}px ${FONT_STACK}`,
+      });
+      ctx.font = `500 ${f3}px ${FONT_STACK}`;
+      const addr = wrapText(ctx, info.address, textColW, 3);
+      if (addr.lines.length) {
+        blocks.push({ lines: addr.lines, lh: lh3, color: '#eef4fc', font: `500 ${f3}px ${FONT_STACK}` });
+      }
+    }
+
+    if (info.note) {
+      ctx.font = `600 ${f4}px ${FONT_STACK}`;
+      const note = wrapText(ctx, `Catatan: ${info.note}`, textColW, 2);
+      if (note.lines.length) {
+        blocks.push({ lines: note.lines, lh: lh4, color: '#ffd166', font: `600 ${f4}px ${FONT_STACK}` });
+      }
+    }
+
+    const textH = blocks.reduce((sum, b, i) => sum + b.lines.length * b.lh + (i ? blockGap : 0), 0);
+    const boxH = Math.max(textH, itemCount ? square : 0) + innerPad * 2;
     const boxY = H - pad - boxH;
 
     // Kotak gelap semi-transparan.
@@ -1301,45 +1538,37 @@
     ctx.fillRect(boxX, boxY, barW, boxH);
     ctx.restore();
 
-    // Mini-map di kiri.
+    // Gambar logo dan peta mini sesuai posisinya.
     const contentX = boxX + barW + innerPad;
-    const mapY = boxY + (boxH - mapSize) / 2;
-    drawMiniMap(ctx, contentX, mapY, mapSize, info.tile, Math.max(2, radius * 0.75), s);
+    const itemY = Math.round(boxY + (boxH - square) / 2);
+    const itemRadius = Math.max(2, radius * 0.75);
+    const drawItem = (kind, x) => {
+      if (kind === 'logo') drawLogo(ctx, x, itemY, square, info.logo, itemRadius, s);
+      else drawMiniMap(ctx, x, itemY, square, info.tile, itemRadius, s);
+    };
+    let leftX = contentX;
+    for (const kind of leftItems) {
+      drawItem(kind, leftX);
+      leftX += square + gap;
+    }
+    let rightX = boxX + boxW - innerPad - square;
+    for (const kind of rightItems) {
+      drawItem(kind, rightX);
+      rightX -= square + gap;
+    }
 
-    // Kolom teks di kanan mini-map.
-    const textX = contentX + mapSize + gap;
+    // Kolom teks di antara item kiri dan kanan.
+    const textX = contentX + leftItems.length * (square + gap);
     let y = boxY + (boxH - textH) / 2;
-
-    // Baris 1: hari, tanggal, jam WIB (bold).
-    ctx.fillStyle = '#ffffff';
-    ctx.font = `700 ${f1}px ${FONT_STACK}`;
-    ctx.fillText(titleLine, textX, y);
-    y += lh1 + blockGap;
-
-    // Baris 2: koordinat & akurasi.
-    ctx.fillStyle = '#a9d6ff';
-    ctx.font = `600 ${f2}px ${FONT_STACK}`;
-    ctx.fillText(coordLine, textX, y);
-    y += lh2 + blockGap;
-
-    // Baris 3: alamat (maks 3 baris).
-    ctx.fillStyle = '#eef4fc';
-    ctx.font = `500 ${f3}px ${FONT_STACK}`;
-    for (const line of addr.lines) {
-      ctx.fillText(line, textX, y);
-      y += lh3;
-    }
-
-    // Baris 4: catatan proyek (bila diisi, maks 2 baris).
-    if (note.lines.length) {
-      y += blockGap;
-      ctx.fillStyle = '#ffd166';
-      ctx.font = `600 ${f4}px ${FONT_STACK}`;
-      for (const line of note.lines) {
+    blocks.forEach((b, i) => {
+      if (i) y += blockGap;
+      ctx.fillStyle = b.color;
+      ctx.font = b.font;
+      for (const line of b.lines) {
         ctx.fillText(line, textX, y);
-        y += lh4;
+        y += b.lh;
       }
-    }
+    });
 
     ctx.restore();
   }
@@ -1376,6 +1605,11 @@
         : (state.online ? 'Menunggu sinyal GPS…' : OFFLINE_ADDRESS),
       note: els.noteInput.value.trim(),
       tile: tileData,
+      project: settings.projectName,
+      useGeotag: settings.useGeotag,
+      useMap: settings.useMap,
+      mapPosition: settings.mapPosition,
+      logo: settings.useLogo && state.logoImage ? state.logoImage : null,
     };
   }
 
@@ -1756,14 +1990,19 @@
   }
 
   function switchTab(name) {
-    const isKamera = name !== 'riwayat';
-    els.tabKamera.classList.toggle('is-active', isKamera);
-    els.tabRiwayat.classList.toggle('is-active', !isKamera);
-    els.tabKamera.setAttribute('aria-selected', String(isKamera));
-    els.tabRiwayat.setAttribute('aria-selected', String(!isKamera));
-    els.panelKamera.hidden = !isKamera;
-    els.panelRiwayat.hidden = isKamera;
-    if (!isKamera) refreshHistory();
+    const active = name === 'riwayat' || name === 'atur' ? name : 'kamera';
+    const tabs = {
+      kamera: [els.tabKamera, els.panelKamera],
+      riwayat: [els.tabRiwayat, els.panelRiwayat],
+      atur: [els.tabAtur, els.panelAtur],
+    };
+    for (const [key, [tab, panel]] of Object.entries(tabs)) {
+      const on = key === active;
+      tab.classList.toggle('is-active', on);
+      tab.setAttribute('aria-selected', String(on));
+      panel.hidden = !on;
+    }
+    if (active === 'riwayat') refreshHistory();
   }
 
   function registerServiceWorker() {
@@ -1781,6 +2020,7 @@
   function bindEvents() {
     els.tabKamera.addEventListener('click', () => switchTab('kamera'));
     els.tabRiwayat.addEventListener('click', () => switchTab('riwayat'));
+    els.tabAtur.addEventListener('click', () => switchTab('atur'));
 
     els.btnCamera.addEventListener('click', () => els.cameraInput.click());
     els.btnGallery.addEventListener('click', () => els.galleryInput.click());
@@ -1805,6 +2045,45 @@
       updateNoteHint();
     });
 
+    // Pengaturan watermark (tab Atur).
+    els.btnLogoPick.addEventListener('click', () => els.logoInput.click());
+    els.logoInput.addEventListener('change', (event) => {
+      const input = event.target;
+      const file = input.files && input.files[0];
+      input.value = '';
+      if (file) handleLogoFile(file);
+    });
+    els.btnLogoRemove.addEventListener('click', removeLogo);
+    els.swLogo.addEventListener('change', () => {
+      if (els.swLogo.checked && !(settings.logoDataUrl && state.logoImage)) {
+        els.swLogo.checked = false;
+        toast('Pilih logo terlebih dahulu.', 'info');
+        els.logoInput.click();
+        return;
+      }
+      settings.useLogo = els.swLogo.checked;
+      settingsChanged();
+    });
+    els.projectInput.addEventListener('input', () => {
+      settings.projectName = els.projectInput.value.slice(0, 80);
+      saveSettings();
+      queueRender();
+    });
+    els.swGeotag.addEventListener('change', () => {
+      settings.useGeotag = els.swGeotag.checked;
+      settingsChanged();
+      if (settings.useGeotag) ensureMapTile();
+    });
+    els.swMap.addEventListener('change', () => {
+      settings.useMap = els.swMap.checked;
+      settingsChanged();
+      if (settings.useMap) ensureMapTile();
+    });
+    els.selMapPos.addEventListener('change', () => {
+      settings.mapPosition = els.selMapPos.value === 'right' ? 'right' : 'left';
+      settingsChanged();
+    });
+
     els.btnDownload.addEventListener('click', () => { handleDownload(); });
     els.btnDownloadWm.addEventListener('click', () => { handleDownloadSingle('wm'); });
     els.btnDownloadOriginal.addEventListener('click', () => { handleDownloadSingle('original'); });
@@ -1822,6 +2101,7 @@
     cacheElements();
     state.online = navigator.onLine !== false;
     loadNote();
+    loadSettings();
     bindEvents();
 
     if (!window.isSecureContext) {
@@ -1837,6 +2117,8 @@
     updateMapHint();
     updateQueueUI();
     syncActionButtons();
+    applySettingsUI();
+    restoreLogo();
 
     refreshHistory();
     registerServiceWorker();
