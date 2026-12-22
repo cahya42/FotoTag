@@ -406,13 +406,14 @@
       }
       const wmName = rec.filename || buildFilename(new Date(rec.createdAt || Date.now()));
       const orig = historyOriginalInfo(rec);
-      triggerDownloadPair(rec.blob, wmName, orig ? orig.blob : null, orig ? orig.filename : '');
-      toast(
-        orig
-          ? '2 foto diunduh ulang: ber-watermark dan foto asli. Izinkan unduhan ganda bila browser meminta.'
-          : 'Foto ber-watermark diunduh ulang dari riwayat offline.',
-        'success'
-      );
+      btn.disabled = true;
+      let result;
+      try {
+        result = await deliverPair(rec.blob, wmName, orig ? orig.blob : null, orig ? orig.filename : '');
+      } finally {
+        btn.disabled = false;
+      }
+      reportPairResult(result, { again: true });
       return;
     }
 
@@ -422,8 +423,14 @@
         toast('File foto asli tidak ditemukan di riwayat.', 'error');
         return;
       }
-      triggerDownload(orig.blob, orig.filename);
-      toast('Foto asli tanpa watermark diunduh ulang.', 'success');
+      btn.disabled = true;
+      let res;
+      try {
+        res = await saveFile(orig.blob, orig.filename);
+      } finally {
+        btn.disabled = false;
+      }
+      reportSingleResult(res, 'Foto asli tanpa watermark diunduh ulang.', 'Foto asli tanpa watermark disimpan ulang.');
       return;
     }
 
@@ -456,14 +463,131 @@
     setTimeout(() => URL.revokeObjectURL(url), 15000);
   }
 
-  // Unduh 2 file: foto ber-watermark lalu foto asli tanpa watermark.
-  // Kedua klik dijalankan langsung di dalam gestur pengguna yang sama, tanpa
-  // setTimeout, karena Safari iOS memblokir unduhan yang lepas dari gestur.
-  function triggerDownloadPair(watermarkedBlob, watermarkedName, originalBlob, originalName) {
-    triggerDownload(watermarkedBlob, watermarkedName);
-    if (!(originalBlob instanceof Blob)) return false;
-    triggerDownload(originalBlob, originalName);
-    return true;
+  // ---------- Simpan file ----------
+  // Chrome Android (159) gagal menyimpan unduhan dari blob:/data: URL: muncul
+  // pesan "download gagal" dan tidak ada file di folder Download. Bila
+  // showSaveFilePicker tersedia (Chrome Android & desktop), file ditulis lewat
+  // dialog Simpan bawaan sistem (DocumentsUI) sehingga file masuk ke folder
+  // pilihan pengguna (bawaan: Download) dengan nama yang benar. Browser lain
+  // (Safari iOS, Firefox) memakai tautan unduhan biasa (blob + atribut download).
+  const HAS_SAVE_PICKER = typeof window.showSaveFilePicker === 'function';
+
+  function errText(err) {
+    return (err && err.message) || 'kesalahan tidak diketahui';
+  }
+
+  function pickerTypesFor(filename, blob) {
+    const ext = (/\.[a-z0-9]+$/i.exec(filename || '') || [''])[0].slice(1).toLowerCase();
+    const type = blob && blob.type ? String(blob.type).toLowerCase() : '';
+    const known = { 'image/jpeg': ['jpg', 'jpeg'], 'image/png': ['png'], 'image/webp': ['webp'], 'image/gif': ['gif'] };
+    if (!ext || !type || !known[type] || !known[type].includes(ext)) return undefined;
+    return [{ description: `Gambar ${ext.toUpperCase()}`, accept: { [type]: [`.${ext}`] } }];
+  }
+
+  // Simpan satu file. Hasil: { status: 'saved' | 'aborted' | 'anchor' | 'failed', error? }
+  // 'anchor' = unduhan biasa (blob) sudah dipicu; 'aborted' = pengguna menutup dialog.
+  async function saveFile(blob, filename) {
+    if (!HAS_SAVE_PICKER) {
+      triggerDownload(blob, filename);
+      return { status: 'anchor' };
+    }
+    const options = { suggestedName: filename };
+    const types = pickerTypesFor(filename, blob);
+    if (types) options.types = types;
+    let handle;
+    try {
+      handle = await window.showSaveFilePicker(options);
+    } catch (err) {
+      if (err && err.name === 'AbortError') return { status: 'aborted' };
+      console.warn('Dialog Simpan gagal dibuka:', err);
+      return { status: 'failed', error: err };
+    }
+    try {
+      const writable = await handle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      return { status: 'saved' };
+    } catch (err) {
+      console.error('Gagal menulis file yang dipilih:', err);
+      return { status: 'failed', error: err };
+    }
+  }
+
+  // Simpan 2 file (ber-watermark lalu asli) atau 1 file bila asli tidak ada.
+  // Mode picker: dialog Simpan muncul berurutan dalam ketukan yang sama dan
+  // nama file sudah terisi, jadi pengguna cukup menekan SIMPAN dua kali.
+  // Hasil: { mode: 'anchor' | 'picker', saved, total, status, error? }
+  async function deliverPair(watermarkedBlob, watermarkedName, originalBlob, originalName) {
+    const hasOriginal = originalBlob instanceof Blob;
+    const total = hasOriginal ? 2 : 1;
+    if (!HAS_SAVE_PICKER) {
+      // Kedua klik dijalankan langsung di dalam gestur pengguna yang sama, tanpa
+      // setTimeout, karena Safari iOS memblokir unduhan yang lepas dari gestur.
+      triggerDownload(watermarkedBlob, watermarkedName);
+      if (hasOriginal) triggerDownload(originalBlob, originalName);
+      return { mode: 'anchor', saved: total, total, status: 'anchor' };
+    }
+    const items = [[watermarkedBlob, watermarkedName]];
+    if (hasOriginal) items.push([originalBlob, originalName]);
+    let saved = 0;
+    for (const [blob, name] of items) {
+      const res = await saveFile(blob, name);
+      if (res.status === 'saved') { saved++; continue; }
+      return { mode: 'picker', saved, total, status: res.status, error: res.error };
+    }
+    return { mode: 'picker', saved, total, status: 'saved' };
+  }
+
+  function reportPairResult(result, { again = false, clear = false } = {}) {
+    const withNote = (msg) => {
+      if (clear && clearNoteAfterFinal()) return `${msg} Catatan dikosongkan (tidak dikunci).`;
+      return msg;
+    };
+    const two = result.total === 2;
+
+    if (result.mode === 'anchor') {
+      let msg;
+      if (again) {
+        msg = two
+          ? '2 foto diunduh ulang: ber-watermark dan foto asli. Izinkan unduhan ganda bila browser meminta.'
+          : 'Foto ber-watermark diunduh ulang dari riwayat offline.';
+      } else {
+        msg = two
+          ? '2 foto diunduh: ber-watermark dan foto asli. Izinkan unduhan ganda bila browser meminta.'
+          : 'Foto ber-watermark diunduh.';
+      }
+      toast(withNote(msg), 'success');
+      return;
+    }
+
+    if (result.saved === result.total) {
+      let msg;
+      if (two) msg = again ? '2 foto disimpan ulang: ber-watermark dan foto asli.' : '2 foto tersimpan: ber-watermark dan foto asli.';
+      else msg = again ? 'Foto ber-watermark disimpan ulang dari riwayat offline.' : 'Foto ber-watermark tersimpan.';
+      toast(withNote(msg), 'success');
+      return;
+    }
+
+    if (result.saved > 0) {
+      const msg = result.status === 'aborted'
+        ? 'Foto ber-watermark tersimpan. Foto asli tidak disimpan karena dialog Simpan dibatalkan.'
+        : `Foto ber-watermark tersimpan. Foto asli gagal disimpan: ${errText(result.error)}.`;
+      toast(withNote(msg), result.status === 'aborted' ? 'info' : 'error');
+      return;
+    }
+
+    if (result.status === 'aborted') {
+      toast('Unduhan dibatalkan. Tidak ada file yang disimpan.', 'info');
+      return;
+    }
+    toast(`Gagal menyimpan file: ${errText(result.error)}.`, 'error');
+  }
+
+  function reportSingleResult(result, anchorMsg, pickerMsg) {
+    if (result.status === 'anchor') toast(anchorMsg, 'success');
+    else if (result.status === 'saved') toast(pickerMsg, 'success');
+    else if (result.status === 'aborted') toast('Unduhan dibatalkan. Tidak ada file yang disimpan.', 'info');
+    else toast(`Gagal menyimpan file: ${errText(result.error)}.`, 'error');
   }
 
   // =====================================================================
@@ -1452,15 +1576,11 @@
       const filename = buildFilename(now);
       const original = state.photo.file instanceof Blob ? state.photo.file : null;
       const originalFilename = original ? buildOriginalFilename(now, original.type) : '';
-      const withOriginal = triggerDownloadPair(blob, filename, original, originalFilename);
-      const cleared = clearNoteAfterFinal();
-      const baseMsg = withOriginal
-        ? '2 foto diunduh: ber-watermark dan foto asli. Izinkan unduhan ganda bila browser meminta.'
-        : 'Foto ber-watermark diunduh.';
-      toast(cleared ? `${baseMsg} Catatan dikosongkan (tidak dikunci).` : baseMsg, 'success');
+      const result = await deliverPair(blob, filename, original, originalFilename);
+      reportPairResult(result, { clear: true });
     } catch (err) {
       console.error('Unduh gagal:', err);
-      toast(`Gagal membuat file JPG: ${err.message || 'kesalahan tidak diketahui'}.`, 'error');
+      toast(`Gagal membuat file JPG: ${errText(err)}.`, 'error');
     } finally {
       state.busy = null;
       syncActionButtons();
@@ -1481,8 +1601,8 @@
         toast('File foto asli tidak tersedia. Muat ulang foto lalu coba lagi.', 'error');
         return;
       }
-      triggerDownload(original, buildOriginalFilename(now, original.type));
-      toast('Foto asli tanpa watermark diunduh.', 'success');
+      const res = await saveFile(original, buildOriginalFilename(now, original.type));
+      reportSingleResult(res, 'Foto asli tanpa watermark diunduh.', 'Foto asli tanpa watermark tersimpan.');
       return;
     }
     if (!state.position) {
@@ -1493,17 +1613,17 @@
     syncActionButtons();
     try {
       const { blob } = await composeBlob();
-      triggerDownload(blob, buildFilename(now));
-      const cleared = clearNoteAfterFinal();
-      toast(
-        cleared
-          ? 'Foto ber-watermark diunduh. Catatan dikosongkan (tidak dikunci).'
-          : 'Foto ber-watermark diunduh.',
-        'success'
-      );
+      const res = await saveFile(blob, buildFilename(now));
+      if (res.status === 'saved' || res.status === 'anchor') {
+        const msg = res.status === 'saved' ? 'Foto ber-watermark tersimpan.' : 'Foto ber-watermark diunduh.';
+        const cleared = clearNoteAfterFinal();
+        toast(cleared ? `${msg} Catatan dikosongkan (tidak dikunci).` : msg, 'success');
+      } else {
+        reportSingleResult(res, '', '');
+      }
     } catch (err) {
       console.error('Unduh gagal:', err);
-      toast(`Gagal membuat file JPG: ${err.message || 'kesalahan tidak diketahui'}.`, 'error');
+      toast(`Gagal membuat file JPG: ${errText(err)}.`, 'error');
     } finally {
       state.busy = null;
       syncActionButtons();
@@ -1558,7 +1678,7 @@
       if (isQuota) {
         toast('Penyimpanan perangkat penuh. Hapus beberapa foto di tab Riwayat lalu coba lagi.', 'error');
       } else {
-        toast(`Gagal menyimpan ke riwayat: ${err.message || 'kesalahan tidak diketahui'}.`, 'error');
+        toast(`Gagal menyimpan ke riwayat: ${errText(err)}.`, 'error');
       }
     } finally {
       state.busy = null;

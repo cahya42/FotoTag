@@ -38,6 +38,8 @@ FotoTag/
   1. `gps-map-camera_YYYYMMDD_HHMMSS.jpg` — foto ber-watermark geotag (JPG kualitas 0.92, sisi terpanjang maksimal 1600 px).
   2. `gps-map-camera_YYYYMMDD_HHMMSS_asli.jpg` — foto asli tanpa watermark, memakai file asli dari kamera/galeri (ekstensi mengikuti jenis file: `.jpg`, `.png`, `.webp`, atau `.gif`).
   Kedua unduhan dipicu langsung dalam satu ketukan (tanpa `setTimeout`). Bila browser meminta izin unduhan ganda, pilih Izinkan.
+  - **Chrome Android & Chrome/Edge desktop** (punya `showSaveFilePicker`): setiap file ditulis lewat dialog **Simpan** bawaan sistem (DocumentsUI di Android), bukan tautan `blob:`. Nama file sudah terisi dan folder bawaan adalah **Download**; tekan **SIMPAN** untuk file pertama, dialog kedua muncul otomatis untuk foto asli dengan akhiran `_asli`. Ini dipakai karena Chrome Android 159 gagal menyimpan unduhan dari `blob:`/`data:` URL (pesan "download gagal", tidak ada file di folder Download).
+  - **Browser lain** (Safari iOS, Firefox): memakai tautan unduhan biasa (`blob:` + atribut `download`).
 - **Tombol cadangan**: "Unduh Geotag Saja" dan "Unduh Asli Saja" mengunduh satu file per ketukan. Pakai bila browser HP (misalnya Safari iPhone) atau pengaturan "Automatic downloads" hanya mengizinkan satu file per ketukan. Tombol "Unduh Geotag Saja" butuh GPS terkunci; "Unduh Asli Saja" tidak butuh GPS dan tidak mengosongkan catatan.
 - **Tombol simpan**: "Simpan ke Riwayat Offline" menyimpan kedua file (ber-watermark dan asli) ke IndexedDB.
 - **Tab Riwayat**: daftar foto tersimpan di IndexedDB, badge jumlah antrean, tombol "Unduh Ulang" (mengunduh lagi kedua file), "Unduh Asli" (satu file asli saja), dan "Hapus" per item. Tersedia juga info antrean di tab Kamera.
@@ -77,7 +79,7 @@ Service Worker didaftarkan otomatis oleh `js/app.js` (`registerServiceWorker()`)
 navigator.serviceWorker.register('./sw.js');
 ```
 
-Pendaftaran hanya berjalan di secure context (HTTPS/localhost). Saat pertama kali online, `sw.js` menyimpan app shell ke cache `gps-map-camera-shell-v1.2.0`. Setelah itu aplikasi bisa dibuka tanpa internet. Bila file app shell diubah, naikkan konstanta `VERSION` di `sw.js` agar cache lama dibersihkan.
+Pendaftaran hanya berjalan di secure context (HTTPS/localhost). Saat pertama kali online, `sw.js` menyimpan app shell ke cache `gps-map-camera-shell-v1.3.0`. Setelah itu aplikasi bisa dibuka tanpa internet. Bila file app shell diubah, naikkan konstanta `VERSION` di `sw.js` agar cache lama dibersihkan.
 
 ## Aturan teknis & penanganan kasus khusus
 
@@ -91,6 +93,8 @@ Pendaftaran hanya berjalan di secure context (HTTPS/localhost). Saat pertama kal
 | Tile peta gagal | Timeout 6 detik, mini-map memakai placeholder, status di kartu preview: "Mini-map gagal dimuat". |
 | Penyimpanan penuh | Pesan "Penyimpanan perangkat penuh…" dan saran menghapus foto di tab Riwayat. Riwayat menyimpan 2 file per foto (ber-watermark + asli), jadi ruang yang dipakai lebih besar. |
 | Unduhan ganda diblokir browser | Foto ber-watermark tetap terunduh lebih dulu. Izinkan unduhan ganda (Chrome/Edge: izin "Automatic downloads"), lalu pakai tombol "Unduh Asli Saja" atau "Unduh Geotag Saja". Di tab Riwayat tersedia "Unduh Asli". |
+| Chrome Android gagal unduh `blob:` | Chrome Android 159 menolak unduhan dari `blob:`/`data:` (pesan "1 download gagal"). Aplikasi otomatis memakai `showSaveFilePicker` (dialog Simpan sistem) di Chrome, jadi dua file tetap tersimpan ke folder Download dengan nama benar. |
+| Dialog Simpan ditutup di tengah jalan | Foto ber-watermark sudah tersimpan dan tetap aman; aplikasi memberi tahu bahwa foto asli belum disimpan. Tekan "Unduh Asli Saja" atau "Unduh Ulang" untuk mengulang. |
 | Safari iPhone | Dua unduhan dipicu dalam satu ketukan. Safari menampilkan dialog konfirmasi unduhan untuk tiap file; ketuk Download/Unduh. Bila hanya satu file yang masuk, pakai tombol "Unduh Geotag Saja" atau "Unduh Asli Saja". |
 | HTTP (bukan HTTPS) | Peringatan tampil, tombol kamera dinonaktifkan; galeri & riwayat tetap bekerja. |
 | File bukan gambar | Pesan error jelas, foto sebelumnya tidak hilang. |
