@@ -1,0 +1,5 @@
+# Folder salinan untuk deploy Freebuff Sites (dibuat ulang tiap deploy)
+/dist/
+
+# Berkas lokal Freebuff
+/.freebuff/

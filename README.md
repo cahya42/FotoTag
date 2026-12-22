@@ -2,6 +2,14 @@
 
 PWA dokumentasi lapangan (survei proyek, kunjungan tim, audit lokasi). Aplikasi menempelkan watermark geotag ke foto langsung di perangkat memakai HTML5 Canvas: tanggal-jam WIB, koordinat GPS, akurasi, alamat hasil reverse geocoding, catatan proyek, nama pekerjaan, logo pengguna, dan mini-map statis. Isi dan tata letak watermark diatur di tab **Atur**. Dibuat dengan HTML, CSS, dan JavaScript murni tanpa framework, tanpa API key, dan siap dipakai offline.
 
+## Alamat aplikasi
+
+Aplikasi sudah dipasang di alamat tetap (HTTPS):
+
+**https://gps-map-camera-41hksa.freebuff.site**
+
+Alamat ini bisa dibuka langsung dari HP tanpa tunnel dan tanpa server laptop. Versi uji (preview): `https://gps-map-camera-41hksa-preview.freebuff.site`.
+
 ## Struktur file
 
 ```
@@ -18,6 +26,8 @@ FotoTag/
 │   ├── icon-512.png
 │   ├── icon-maskable-512.png
 │   └── apple-touch-icon-180.png
+├── deploy.json                 # Manifest deploy Freebuff Sites (entrypoint, folder dist)
+├── site-worker.js              # Worker kecil yang menyajikan file statis situs
 └── README.md
 ```
 
@@ -64,13 +74,30 @@ npx serve .
 python -m http.server 8080
 ```
 
-Lalu buka `http://localhost:8080` di desktop. Untuk menguji di HP, deploy ke hosting HTTPS (GitHub Pages, Netlify, Cloudflare Pages, Vercel) atau pakai tunnel HTTPS.
+Lalu buka `http://localhost:8080` di desktop.
+
+### Deploy ke Freebuff Sites (dipakai alamat tetap di atas)
+
+Situs hanya menerima file statis, tidak menjalankan `git` atau Node. Alurnya:
+
+1. Salin app shell ke folder `dist/` (folder ini diabaikan git):
+
+   ```bash
+   rm -rf dist && mkdir -p dist
+   cp index.html manifest.webmanifest sw.js dist/
+   cp -r css js icons dist/
+   ```
+
+2. Deploy lewat panel **Sites** di Freebuff Desktop (site **GPS Map Camera**) atau minta agen: `sites deploy` dengan `manifestPath: "deploy.json"`.
+
+`deploy.json` memakai `site-worker.js` sebagai entrypoint dan `dist/` sebagai folder aset. Ulangi langkah 1 setiap kali file aplikasi berubah, lalu deploy ulang. Naikkan `VERSION` di `sw.js` agar HP mengambil file baru.
 
 ### Deploy ke GitHub Pages
 
-1. Push repo ini ke GitHub (`main`).
-2. Buka **Settings → Pages**, pilih **Deploy from a branch**, branch `main`, folder `/ (root)`.
-3. Buka `https://<username>.github.io/FotoTag/`. Semua path memakai path relatif (`./`), jadi tetap berfungsi di subfolder.
+GitHub Pages di akun GitHub Free hanya jalan di repo **publik**; repo privat butuh GitHub Pro. Bila repo ini dijadikan publik:
+
+1. Buka **Settings → Pages**, pilih **Deploy from a branch**, branch `main`, folder `/ (root)`.
+2. Buka `https://cahya42.github.io/FotoTag/`. Semua path memakai path relatif (`./`), jadi tetap berfungsi di subfolder.
 
 ## Instal ke layar utama
 
